@@ -77,6 +77,7 @@ export interface CrdtOperationRecord {
 }
 
 export interface CommsGroupMetadata {
+  readonly channel?: string;
   readonly groupId: string;
   readonly epoch: number;
   readonly epochSecret: string;
@@ -554,7 +555,12 @@ export function encodeLatticeCrdtBatch(batchObj: CrdtOperationsBatch): Buffer {
   const header: number[] = [];
   writeVarint(header, ops.length);
   writeVarint(header, intern(project));
-  header.push(commsGroup ? 1 : 0);
+  const commsFlag = commsGroup
+    ? commsGroup.channel && commsGroup.channel !== "@comms"
+      ? 2
+      : 1
+    : 0;
+  header.push(commsFlag);
   if (commsGroup) {
     writeVarint(header, intern(commsGroup.groupId || ""));
     writeVarint(header, Number(commsGroup.epoch || 1));
@@ -562,6 +568,9 @@ export function encodeLatticeCrdtBatch(batchObj: CrdtOperationsBatch): Buffer {
     const cRelays = Array.isArray(commsGroup.relays) ? commsGroup.relays : [];
     writeVarint(header, cRelays.length);
     for (const r of cRelays) writeVarint(header, intern(r));
+    if (commsFlag === 2) {
+      writeVarint(header, intern(commsGroup.channel || ""));
+    }
   }
 
   writeVarint(header, stringPool.length);
@@ -604,14 +613,15 @@ export function decodeLatticeCrdtBatch(bufInput: Buffer | Uint8Array): CrdtOpera
   const projIdx = Number(projIdxVar.value);
   offset = projIdxVar.nextOffset;
 
-  const hasComms = buf[offset++] === 1;
+  const commsFlag = buf[offset++] || 0;
   let commsIndices: {
     groupIdIdx: number;
     epoch: number;
     secretIdx: number;
     relayIdxs: number[];
+    channelIdx?: number;
   } | null = null;
-  if (hasComms) {
+  if (commsFlag === 1 || commsFlag === 2) {
     const gIdVar = readVarint(buf, offset);
     offset = gIdVar.nextOffset;
     const epVar = readVarint(buf, offset);
@@ -626,11 +636,18 @@ export function decodeLatticeCrdtBatch(bufInput: Buffer | Uint8Array): CrdtOpera
       offset = rv.nextOffset;
       rIdxs.push(Number(rv.value));
     }
+    let channelIdx: number | undefined;
+    if (commsFlag === 2) {
+      const chVar = readVarint(buf, offset);
+      offset = chVar.nextOffset;
+      channelIdx = Number(chVar.value);
+    }
     commsIndices = {
       groupIdIdx: Number(gIdVar.value),
       epoch: Number(epVar.value),
       secretIdx: Number(secVar.value),
       relayIdxs: rIdxs,
+      ...(channelIdx !== undefined ? { channelIdx } : {}),
     };
   }
 
@@ -664,6 +681,7 @@ export function decodeLatticeCrdtBatch(bufInput: Buffer | Uint8Array): CrdtOpera
   let commsGroup: CommsGroupMetadata | undefined;
   if (commsIndices) {
     commsGroup = {
+      ...(commsIndices.channelIdx !== undefined ? { channel: stringPool[commsIndices.channelIdx] ?? "" } : {}),
       groupId: stringPool[commsIndices.groupIdIdx] ?? "",
       epoch: commsIndices.epoch,
       epochSecret: stringPool[commsIndices.secretIdx] ?? "",

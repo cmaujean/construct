@@ -312,11 +312,18 @@ As you and the crew work, Construct records inflection points onto the tape in r
 
 You can share a specific project's gotchas, sequential tape, state head, and construct comms with a collaborator (for example, Alice on Windows working with Bob on Linux) without exposing any of your other projects.
 
-### Step 1: Inviting a Collaborator
+### Step 1: Inviting a Collaborator (Single Repo or Multi-Repo Bundle)
 In OpenCode (or terminal), say:
 
 > **"Create a Construct invite for `acme/alpha_app`."**  
 > *(CLI: `construct invite acme/alpha_app`)*
+
+To onboard a teammate onto multiple repositories in a single link while keeping their Courier comms isolated from other teams or organizations, pass a comma-separated bundle and `--comms-scope <slug>` (or `--no-comms` for project tapes only):
+
+```bash
+# Single isolated-org bundle invite (1 URI for N repos + isolated @comms/scope/acme channel)
+construct invite acme/web_app,acme/api_service --comms-scope acme
+```
 
 Construct outputs a single signed and AEAD-wrapped **out-of-band invitation URI**:
 
@@ -325,9 +332,10 @@ construct://invite/eyJwIjoi...#a8F3...
 ```
 
 What is bundled inside that signed token:
-- The project key (`acme/alpha_app`).
-- The repository's **Git remote URL** (`origin`) and **branch** (auto-detected from your checkout), plus any optional bootstrap commands (`--setup "npm install"`).
-- The project's **Group ID, epoch, and 256-bit `ChaCha20-Poly1305` AEAD-wrapped welcome secret** (unwrapped via `X25519` ECDH or a 256-bit `#...` fragment seed so `epochSecret` never appears in plaintext inside the JSON payload).
+- One project key (`acme/alpha_app`) or an array of bundled project keys (`construct.mls.join.bundle`).
+- Each repository's **Git remote URL** (`origin`) and **branch** (auto-detected from your checkout), plus any optional bootstrap commands (`--setup "npm install"`).
+- Each project's **Group ID, epoch, and 256-bit `ChaCha20-Poly1305` AEAD-wrapped welcome secret** (unwrapped via `X25519` ECDH or a 256-bit `#...` fragment seed so `epochSecret` never appears in plaintext inside the JSON payload).
+- The bound **Comms channel** (`@comms` by default, `@comms/scope/<slug>` when `--comms-scope` is used, or omitted when `--no-comms` is passed).
 - The WebSocket relay endpoints (defaults to zero-signup public NIP-01 store-and-forward relays `wss://nos.lol` and `wss://relay.damus.io`, or your own self-hosted `construct relay --port 8787`).
 
 > **Why Stateless Epoch-Keyed AEAD instead of stateful IETF RFC 9420 (TreeKEM)?** Strict RFC 9420 requires a central ordering server ("Delivery Service") to serialize `Commit` frames and immediately deletes per-message keys after decryption, which breaks out-of-order CRDT state convergence and historical catch-up across stateless store-and-forward relays. Construct uses **Stateless Epoch-Keyed AEAD** (`HKDF-SHA256` + `ChaCha20-Poly1305` with authenticated `AAD` + pinned `Ed25519` sender signatures) so any group member holding `(groupId, epoch, epochSecret)` can decrypt CRDT delta packets in any arrival order across multiple relays without a central server, while still supporting explicit epoch ratcheting (`ratchetEpochSecret`).
@@ -344,11 +352,12 @@ What happens automatically when they join:
 3. **Automatic Instruction Assimilation:** If the cloned repository contains existing instruction files or dev docs, Construct automatically assimilates its gotchas and scripts into their local `construct.db`.
 4. **Live Encrypted CRDT Delta Sync:** `construct sync acme/alpha_app` pulls encrypted Epoch-Keyed AEAD packets for that project from the WebSocket relay, verifies sender key pinning, epoch match, and inner `AAD` integrity, enforces a 5-minute HLC clock-drift ceiling (`MAX_HLC_DRIFT_MS`), merges all records via a **Hybrid Logical Clock (HLC) CRDT**, and pushes only new local delta operations (`last_sync_hlc`).
 
-### Strict Per-Project Isolation (Zero Bleed Guarantee)
-Not all of your projects are shared with the same people. Construct enforces hard cryptographic and database isolation per project:
+### Strict Per-Project & Per-Org Comms Isolation (Zero Bleed Guarantee)
+Not all of your projects or collaborators belong to the same team. Construct enforces hard cryptographic and database isolation across both project tapes and Courier comms:
 - Each shared project has its own independent group ID and 256-bit epoch key.
-- **Outbound filter (`src/store.js`):** Exporting or syncing a project queries *only* records where `project = '<project>'` and `gotcha.scope = '<project>'`. Your `global` machine gotchas and your other private projects can never be exported into a project packet.
-- **Inbound boundary guard (`src/crdt.js`):** When importing an encrypted packet for a group, `applyCrdtOpsInDb` enforces `op.project === group.project`, `gotcha.scope === group.project`, and `isHlcWithinDrift(op.hlc)`. Even a modified peer cannot inject records for another project, global scope, or a poisoned future timestamp.
+- **Scoped Comms (`--comms-scope <slug>` / `--no-comms`):** Projects created or invited with `--comms-scope <slug>` bind to an isolated `@comms/scope/<slug>` channel instead of the default `@comms` group. Neither invites, project sync packets, message backfills, nor `reconcileCommsGroupInDb` ever cross between `@comms` and `@comms/scope/<slug>` (so collaborators in Org A can never decrypt Org B's direct Courier messages, and `--no-comms` disables comms bundling completely).
+- **Outbound filter (`src/store.ts`):** Exporting or syncing a project queries *only* records where `project = '<project>'` and `gotcha.scope = '<project>'`. Your `global` machine gotchas and your other private projects can never be exported into a project packet.
+- **Inbound boundary guard (`src/crdt.ts`):** When importing an encrypted packet for a group, `applyCrdtOpsInDb` enforces `op.project === group.project`, `gotcha.scope === group.project`, `commsChannel` parity on scoped comms groups, and `isHlcWithinDrift(op.hlc)`. Even a modified peer cannot inject records for another project, foreign comms scope, global scope, or a poisoned future timestamp.
 
 ---
 
@@ -493,8 +502,8 @@ construct gotcha rm <id>
 
 # Causal-Lattice-Evolved Sync, Compaction, Benchmark & Courier Comms
 construct did
-construct invite [comms | <project>] [--relays wss://...] [--git-url ..] [--branch ..] [--setup "cmd1,cmd2"]
-construct join "<construct://invite/...#...>" [--dir <target_dir>]
+construct invite [comms | <proj1,proj2>] [--comms-scope <slug> | --no-comms] [--relays wss://...] [--git-url ..] [--branch ..] [--setup "cmd1,cmd2"]
+construct join "<construct://invite/...#...>" [--dir <target_dir_or_workspace>] [--no-clone]
 construct sync <project|comms> [--relays wss://...]
 construct compact <project>
 construct bench-lattice [-n 40] [--json]

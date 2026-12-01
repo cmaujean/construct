@@ -531,6 +531,7 @@ const CONSTRUCT_TOOL_SPECS = Object.freeze([
         },
         project: { type: 'string', description: 'Optional project key (comms are person-to-person across all shared MLS groups; omit project to route automatically to the recipient)' },
         to: { type: 'string', description: 'Recipient operator id (for msg/inbox/drop), e.g. mike' },
+        commsScope: { type: 'string', description: 'Optional isolated comms scope slug (e.g. bidlogiq -> @comms/scope/bidlogiq)' },
         via: { type: 'string', description: "Optional courier/messenger ROM to deliver the message or reply in-character in the recipient's feed (e.g. 'smeagol', 'moist', 'toot', 'bob', 'oberon')" },
         id: { type: 'integer', description: 'Message id (for reply/ack/hide/purge/apply-drop)' },
         body: { type: 'string', description: "Message or reply text WRITTEN IN THE AUTHENTIC FIRST-PERSON VOICE OF THE COURIER ROM (`via`), preserving 100% of the operator's meaning and technical coordinates" },
@@ -572,13 +573,16 @@ const CONSTRUCT_TOOL_SPECS = Object.freeze([
         },
         target: {
           type: 'string',
-          description: 'Project key (for invite/sync/export/issues-sync/pr-sync), frame seq (for issues-publish), PR number (for pr-review/pr-merge), PR title (for pr-open), construct://invite/... URI (for join), construct://packet/... token (for import), directory path (for assimilate), or output path (for dashboard)',
+          description: 'Project key or comma-separated bundle (for invite/sync/export/issues-sync/pr-sync), frame seq (for issues-publish), PR number (for pr-review/pr-merge), PR title (for pr-open), construct://invite/... URI (for join), construct://packet/... token (for import), directory path (for assimilate), or output path (for dashboard)',
         },
         dir: {
           type: 'string',
-          description: 'Optional local repository directory (target clone path for `join`, or source repo path for `invite`)',
+          description: 'Optional local repository directory (target clone/workspace path for `join`, or source repo path for `invite`)',
         },
         project: { type: 'string', description: 'Project key when assimilating, opening/reviewing/merging a PR, or syncing issues' },
+        commsScope: { type: 'string', description: 'Optional isolated comms scope slug for `invite` (e.g. bidlogiq -> @comms/scope/bidlogiq)' },
+        noComms: { type: 'boolean', description: 'Disable @comms bundling/bridging on `invite`' },
+        noClone: { type: 'boolean', description: 'Register MLS groups on `join` without running git clone' },
         to: { type: 'string', description: 'Optional teammate operator id to notify via Courier when opening, reviewing, or merging a PR' },
         via: { type: 'string', description: "Optional Courier ROM name (e.g. 'toot', 'bob', 'moist') when notifying a teammate on PR open/review/merge" },
         body: { type: 'string', description: 'PR description (for pr-open) or review comment body (for pr-review)' },
@@ -771,6 +775,7 @@ function executeMcpTool(name, input = {}, meta = {}) {
         }
         const args = ['msg', '--to', String(input.to)];
         if (input.project) args.push('--project', String(input.project));
+        if ((input as any).commsScope) args.push('--comms-scope', String((input as any).commsScope));
         if (input.via) args.push('--via', String(input.via));
         if (sessionID) args.push('--session', String(sessionID));
         args.push(msgBody);
@@ -890,6 +895,9 @@ function executeMcpTool(name, input = {}, meta = {}) {
       const args = [String(input.action), String(input.target)];
       if (input.dir) args.push('--dir', String(input.dir));
       if (input.relays) args.push('--relays', String(input.relays));
+      if ((input as any).commsScope) args.push('--comms-scope', String((input as any).commsScope));
+      if ((input as any).noComms) args.push('--no-comms');
+      if ((input as any).noClone) args.push('--no-clone');
       return runConstructCli(args, { timeout: 30000 });
     }
     default:

@@ -2132,6 +2132,18 @@ function buildCourierProfileInDb(db, romNameInput = '', senderUser = '', roleLab
   };
 }
 
+function resolveCommsChannelForMessageInDb(db, projectInput, explicitCommsScope) {
+  if (explicitCommsScope !== undefined && explicitCommsScope !== null) {
+    return crdt.normalizeCommsScope(explicitCommsScope);
+  }
+  if (!projectInput || projectInput === 'global') return '@comms';
+  return crdt.resolveProjectCommsChannelInDb(db, projectInput);
+}
+
+function resolveCommsChannelForProject(projectInput, file = dbPath()) {
+  return withDb((db) => crdt.resolveProjectCommsChannelInDb(db, projectInput), file);
+}
+
 function sendMessage(fields: SendMessageRequest = { body: '' }, file: string = dbPath()) {
   const toUser = String(fields.to || fields.toUser || '').trim().toLowerCase();
   const body = String(fields.body || '').trim();
@@ -2146,15 +2158,33 @@ function sendMessage(fields: SendMessageRequest = { body: '' }, file: string = d
         const fromUser = fields.fromUser
           ? String(fields.fromUser).trim().toLowerCase()
           : user?.id || protocol.detectOsUsername();
+        const dirProj = !fields.project && fields.dir ? resolveProjectFromDirInDb(db, fields.dir) : '';
+        const explicitProj =
+          fields.project && fields.project !== 'global'
+            ? normalizeProject(fields.project)
+            : dirProj
+              ? normalizeProject(dirProj)
+              : '';
+        const scopedChannel =
+          fields.commsScope !== undefined && fields.commsScope !== null
+            ? crdt.normalizeCommsScope(fields.commsScope)
+            : null;
+        if (scopedChannel === '') {
+          throw new Error('cannot send construct message with comms disabled (--no-comms / commsScope=none)');
+        }
         const allGroups = db.prepare('SELECT project FROM mls_groups ORDER BY updated DESC').all();
         const nonCommsGroups = allGroups.filter((g) => !isCommsChannel(g.project));
-        const explicitProj = fields.project && fields.project !== 'global' ? normalizeProject(fields.project) : '';
-        const primaryProject = explicitProj || nonCommsGroups[0]?.project || 'global';
+        const primaryProject = explicitProj || scopedChannel || nonCommsGroups[0]?.project || 'global';
+        const targetCommsChannel = resolveCommsChannelForMessageInDb(db, primaryProject, fields.commsScope);
+        if (targetCommsChannel === '') {
+          throw new Error(`comms is disabled on project "${primaryProject}" (--no-comms)`);
+        }
+
         const fromRom = resolveCourierRomNameInDb(
           db,
           fields.via || fields.fromRom || '',
           fields.sessionId || process.env.CONSTRUCT_SESSION_ID || '',
-          primaryProject === 'global' ? '' : primaryProject
+          primaryProject === 'global' || isCommsChannel(primaryProject) ? '' : primaryProject
         );
         const uid = fields.uid || `msg-${crypto.randomUUID()}`;
         const hlc = crdt.nextHlc(identity.did);
@@ -2175,17 +2205,18 @@ function sendMessage(fields: SendMessageRequest = { body: '' }, file: string = d
           nowHlc: hlc,
         });
 
-        // Divorced Personal Comms (`@comms`): all person-to-person messages ride on the `@comms`
-        // MLS channel rather than inside project archival packets.
-        ensureMlsGroupInDb(db, '@comms', {});
+        // Divorced Personal Comms (`@comms` or scoped `@comms/scope/<slug>`): all person-to-person
+        // messages ride on the resolved comms MLS channel rather than inside project archival packets.
+        ensureMlsGroupInDb(db, targetCommsChannel, { commsChannel: targetCommsChannel });
         crdt.appendCrdtOpInDb(db, {
-          project: '@comms',
+          project: targetCommsChannel,
           entity: 'message',
           recordUid: uid,
           payload: {
             uid,
             hlc,
             project: primaryProject,
+            commsChannel: targetCommsChannel,
             fromUser,
             fromRom,
             fromDid: identity.did,
@@ -2226,7 +2257,7 @@ function replyMessage(idOrUid, replyBodyInput, optionsOrFile = {}, maybeFile = d
           db,
           options.via || options.replyRom || '',
           options.sessionId || process.env.CONSTRUCT_SESSION_ID || '',
-          row.project === 'global' ? '' : row.project
+          row.project === 'global' || isCommsChannel(row.project) ? '' : row.project
         );
         const replyHlc = crdt.nextHlc(identity.did, row.hlc);
 
@@ -2243,16 +2274,18 @@ function replyMessage(idOrUid, replyBodyInput, optionsOrFile = {}, maybeFile = d
         });
 
         const updated = crdt.hydrateMessage(db.prepare('SELECT * FROM messages WHERE id = ?').get(row.id));
+        const targetCommsChannel = crdt.resolveProjectCommsChannelInDb(db, updated.project) || '@comms';
 
-        ensureMlsGroupInDb(db, '@comms', {});
+        ensureMlsGroupInDb(db, targetCommsChannel, { commsChannel: targetCommsChannel });
         crdt.appendCrdtOpInDb(db, {
-          project: '@comms',
+          project: targetCommsChannel,
           entity: 'message',
           recordUid: updated.uid,
           payload: {
             uid: updated.uid,
             hlc: updated.hlc,
             project: updated.project,
+            commsChannel: targetCommsChannel,
             fromUser: updated.fromUser,
             fromRom: updated.fromRom,
             fromDid: updated.fromDid,
@@ -2289,16 +2322,18 @@ function seenMessage(idOrUid, file = dbPath()) {
         const replyHlc = crdt.nextHlc(identity.did, row.reply_hlc || row.hlc);
         db.prepare("UPDATE messages SET status = 'seen', reply_hlc = ? WHERE id = ?").run(replyHlc, row.id);
         const updated = crdt.hydrateMessage(db.prepare('SELECT * FROM messages WHERE id = ?').get(row.id));
+        const targetCommsChannel = crdt.resolveProjectCommsChannelInDb(db, updated.project) || '@comms';
 
-        ensureMlsGroupInDb(db, '@comms', {});
+        ensureMlsGroupInDb(db, targetCommsChannel, { commsChannel: targetCommsChannel });
         crdt.appendCrdtOpInDb(db, {
-          project: '@comms',
+          project: targetCommsChannel,
           entity: 'message',
           recordUid: updated.uid,
           payload: {
             uid: updated.uid,
             hlc: updated.hlc,
             project: updated.project || 'global',
+            commsChannel: targetCommsChannel,
             fromUser: updated.fromUser,
             fromRom: updated.fromRom,
             fromDid: updated.fromDid || identity.did,
@@ -2332,16 +2367,18 @@ function ackMessage(idOrUid, file = dbPath()) {
         const replyHlc = crdt.nextHlc(identity.did, row.reply_hlc || row.hlc);
         db.prepare("UPDATE messages SET status = 'delivered', reply_hlc = ? WHERE id = ?").run(replyHlc, row.id);
         const updated = crdt.hydrateMessage(db.prepare('SELECT * FROM messages WHERE id = ?').get(row.id));
+        const targetCommsChannel = crdt.resolveProjectCommsChannelInDb(db, updated.project) || '@comms';
 
-        ensureMlsGroupInDb(db, '@comms', {});
+        ensureMlsGroupInDb(db, targetCommsChannel, { commsChannel: targetCommsChannel });
         crdt.appendCrdtOpInDb(db, {
-          project: '@comms',
+          project: targetCommsChannel,
           entity: 'message',
           recordUid: updated.uid,
           payload: {
             uid: updated.uid,
             hlc: updated.hlc,
             project: updated.project || 'global',
+            commsChannel: targetCommsChannel,
             fromUser: updated.fromUser,
             fromRom: updated.fromRom,
             fromDid: updated.fromDid || identity.did,
@@ -2396,7 +2433,6 @@ function purgeMessage(idOrUid, file = dbPath()) {
         const twins = db
           .prepare('SELECT * FROM messages WHERE id = ? OR (from_user = ? AND from_rom = ? AND body = ?)')
           .all(row.id, row.from_user, row.from_rom, row.body);
-        const allGroups = db.prepare('SELECT project FROM mls_groups ORDER BY updated DESC').all();
         const identity = crdt.loadOrCreateIdentity();
 
         for (const t of twins) {
@@ -2407,12 +2443,13 @@ function purgeMessage(idOrUid, file = dbPath()) {
             t.uid
           );
           const hlc = crdt.nextHlc(identity.did, t.reply_hlc || t.hlc);
-          ensureMlsGroupInDb(db, '@comms', {});
+          const targetCommsChannel = crdt.resolveProjectCommsChannelInDb(db, t.project) || '@comms';
+          ensureMlsGroupInDb(db, targetCommsChannel, { commsChannel: targetCommsChannel });
           crdt.appendCrdtOpInDb(db, {
-            project: '@comms',
+            project: targetCommsChannel,
             entity: 'message_tombstone',
             recordUid: t.uid,
-            payload: { uid: t.uid, hlc, project: '@comms', purged: true },
+            payload: { uid: t.uid, hlc, project: targetCommsChannel, commsChannel: targetCommsChannel, purged: true },
           });
         }
         return crdt.hydrateMessage(row);
@@ -2695,7 +2732,17 @@ function getIdentity() {
 function ensureMlsGroupInDb(db, projectInput, options = {}) {
   const project = normalizeProject(projectInput);
   const existing = db.prepare('SELECT * FROM mls_groups WHERE project = ?').get(project);
-  if (existing) return crdt.hydrateMlsGroup(existing);
+  if (existing) {
+    if (options.commsChannel !== undefined && existing.comms_channel !== options.commsChannel) {
+      db.prepare('UPDATE mls_groups SET comms_channel = ?, updated = ? WHERE project = ?').run(
+        options.commsChannel,
+        nowIso(),
+        project
+      );
+      return crdt.hydrateMlsGroup(db.prepare('SELECT * FROM mls_groups WHERE project = ?').get(project));
+    }
+    return crdt.hydrateMlsGroup(existing);
+  }
 
   const identity = crdt.loadOrCreateIdentity();
   const user = protocol.getCurrentUserInDb(db);
@@ -2712,11 +2759,17 @@ function ensureMlsGroupInDb(db, projectInput, options = {}) {
     },
   ];
   const now = nowIso();
+  const commsChannel =
+    options.commsChannel !== undefined
+      ? options.commsChannel
+      : isCommsChannel(project)
+        ? project
+        : null;
 
   db.prepare(
-    `INSERT INTO mls_groups (project, group_id, epoch, epoch_secret, members, relays, last_sync_hlc, updated)
-     VALUES (?, ?, 1, ?, ?, ?, '', ?)`
-  ).run(project, groupId, epochSecret, JSON.stringify(members), JSON.stringify(relays), now);
+    `INSERT INTO mls_groups (project, group_id, epoch, epoch_secret, members, relays, last_sync_hlc, comms_channel, updated)
+     VALUES (?, ?, 1, ?, ?, ?, '', ?, ?)`
+  ).run(project, groupId, epochSecret, JSON.stringify(members), JSON.stringify(relays), commsChannel, now);
 
   crdt.backfillProjectCrdtLogInDb(db, project);
   return crdt.hydrateMlsGroup(db.prepare('SELECT * FROM mls_groups WHERE project = ?').get(project));
@@ -2746,602 +2799,6 @@ function detectRepoGitMetaInDb(db, project, explicitRepoDir) {
     }).trim();
   } catch (_) {}
   return { gitUrl, branch, repoDir };
-}
-
-function createInvite(projectInput, options = {}, file = dbPath()) {
-  const rawInput = options.comms && !projectInput ? '@comms' : projectInput || (options.comms ? '@comms' : '');
-  const project = normalizeProject(rawInput);
-  if (project === 'global') {
-    throw new Error('cannot create a project invite for "global" scope');
-  }
-  const isComms = isCommsChannel(project) || Boolean(options.comms);
-
-  return withDb(
-    (db) =>
-      tx(db, () => {
-        const detectedGit = isComms ? { gitUrl: '', branch: '', repoDir: '' } : detectRepoGitMetaInDb(db, project, options.repoDir);
-        const repoMeta = {
-          gitUrl: isComms ? '' : options.gitUrl !== undefined ? String(options.gitUrl).trim() : detectedGit.gitUrl,
-          branch: isComms ? '' : options.branch !== undefined ? String(options.branch).trim() : detectedGit.branch,
-          setupCommands: isComms ? [] : options.setup ? normalizeRefs(options.setup) : [],
-          commsOnly: isComms,
-        };
-        const group = ensureMlsGroupInDb(db, project, options);
-        // When creating a project invite, automatically create/bundle a divorced `@comms` personal comms link
-        const commsGroup = isComms ? group : ensureMlsGroupInDb(db, '@comms', options);
-        const identity = crdt.loadOrCreateIdentity();
-        const user = protocol.getCurrentUserInDb(db);
-        const inviteUri = crdt.createDidCommInvite(group, identity, user, {
-          ...repoMeta,
-          commsGroup: isComms ? null : commsGroup,
-        });
-        return {
-          inviteUri,
-          project: group.project,
-          commsOnly: isComms,
-          commsGroupId: commsGroup.groupId,
-          gitUrl: repoMeta.gitUrl,
-          branch: repoMeta.branch,
-          setupCommands: repoMeta.setupCommands,
-          groupId: group.groupId,
-          epoch: group.epoch,
-          fromDid: identity.did,
-        };
-      }),
-    file
-  );
-}
-
-function validateGitCloneParams(gitUrl, branch = '') {
-  const url = String(gitUrl || '').trim();
-  const br = String(branch || '').trim();
-  if (!url) return true;
-  if (url.startsWith('-') || /^ext::/i.test(url) || /[\r\n\0]/.test(url)) {
-    throw new Error(`unsafe gitUrl rejected by Construct security guard: "${url}"`);
-  }
-  if (br && (br.startsWith('-') || br.includes('..') || !/^[A-Za-z0-9._/-]+$/.test(br))) {
-    throw new Error(`unsafe git branch rejected by Construct security guard: "${br}"`);
-  }
-  return true;
-}
-
-function joinInvite(inviteUri, options = {}, file = dbPath()) {
-  const invite = crdt.parseAndVerifyDidCommInvite(inviteUri);
-  const b = invite.body;
-  const project = normalizeProject(b.project);
-  if (project === 'global') {
-    throw new Error('refusing invite for "global" scope');
-  }
-  const isComms = isCommsChannel(project);
-  if (!isComms) {
-    validateGitCloneParams(b.gitUrl, b.branch);
-  }
-
-  const resolvedTargetDir = isComms
-    ? ''
-    : withDb((db) => {
-        if (options.targetDir) return path.resolve(expandHome(options.targetDir));
-        if (options.srcRoot) return path.join(expandHome(options.srcRoot), ...project.split('/'));
-        const fromDb = defaultRepoPathInDb(db, project);
-        if (fromDb) return path.resolve(expandHome(fromDb));
-        return '';
-      }, file);
-
-  const targetDir = resolvedTargetDir;
-  let cloned = false;
-  let setupRan = false;
-
-  if (!isComms && !targetDir && b.gitUrl && options.clone !== false) {
-    throw new Error(
-      `no local target directory or workspace_root configured to clone "${project}" (${b.gitUrl}). Pass --dir <target_path> or set your workspace root via "construct user set <id> --workspace-root <dir>".`
-    );
-  }
-
-  if (!isComms && targetDir && !fs.existsSync(targetDir) && b.gitUrl && options.clone !== false) {
-    fs.mkdirSync(path.dirname(targetDir), { recursive: true });
-    const cloneArgs = ['clone'];
-    if (b.branch) cloneArgs.push('--branch', b.branch);
-    cloneArgs.push('--', b.gitUrl, targetDir);
-    execFileSync('git', cloneArgs, {
-      encoding: 'utf8',
-      stdio: 'pipe',
-      windowsHide: true,
-    });
-    cloned = true;
-  }
-
-  if (!isComms && targetDir && fs.existsSync(targetDir) && Array.isArray(b.setupCommands) && b.setupCommands.length > 0 && options.runSetup) {
-    for (const cmd of b.setupCommands) {
-      execSync(cmd, { cwd: targetDir, stdio: 'pipe', windowsHide: true });
-    }
-    setupRan = true;
-  }
-
-  const res = withDb(
-    (db) =>
-      tx(db, () => {
-        const identity = crdt.loadOrCreateIdentity();
-        const user = protocol.getCurrentUserInDb(db);
-        const selfMember = {
-          did: identity.did,
-          userId: user?.id || protocol.detectOsUsername(),
-          signPub: identity.signPub,
-          dhPub: identity.dhPub,
-          latticeV2: true,
-        };
-        const members = [b.inviterMember];
-        if (!members.some((m) => m.did === selfMember.did)) {
-          members.push(selfMember);
-        }
-        const now = nowIso();
-
-        db.prepare(
-          `INSERT INTO mls_groups (project, group_id, epoch, epoch_secret, members, relays, last_sync_hlc, updated)
-           VALUES (?, ?, ?, ?, ?, ?, '', ?)
-           ON CONFLICT(project) DO UPDATE SET
-             group_id = excluded.group_id,
-             epoch = excluded.epoch,
-             epoch_secret = excluded.epoch_secret,
-             members = excluded.members,
-             relays = excluded.relays,
-             updated = excluded.updated`
-        ).run(
-          project,
-          b.groupId,
-          Number(b.epoch),
-          b.epochSecret,
-          JSON.stringify(members),
-          JSON.stringify(b.relays || crdt.DEFAULT_RELAYS),
-          now
-        );
-
-        if (!isComms && b.commsGroup && b.commsGroup.groupId && b.commsGroup.epochSecret) {
-          db.prepare(
-            `INSERT INTO mls_groups (project, group_id, epoch, epoch_secret, members, relays, last_sync_hlc, updated)
-             VALUES ('@comms', ?, ?, ?, ?, ?, '', ?)
-             ON CONFLICT(project) DO UPDATE SET
-               group_id = excluded.group_id,
-               epoch = excluded.epoch,
-               epoch_secret = excluded.epoch_secret,
-               members = excluded.members,
-               relays = excluded.relays,
-               updated = excluded.updated`
-          ).run(
-            b.commsGroup.groupId,
-            Number(b.commsGroup.epoch || 1),
-            b.commsGroup.epochSecret,
-            JSON.stringify(members),
-            JSON.stringify(b.relays || crdt.DEFAULT_RELAYS),
-            now
-          );
-        }
-
-        if (!isComms && targetDir) {
-          db.prepare(
-            `INSERT INTO heads (project, repo, state, next, updated)
-             VALUES (?, ?, '', '', ?)
-             ON CONFLICT(project) DO UPDATE SET repo = excluded.repo`
-          ).run(project, targetDir, now);
-        }
-
-        if (!isComms) {
-          crdt.backfillProjectCrdtLogInDb(db, project);
-        }
-        return {
-          group: crdt.hydrateMlsGroup(db.prepare('SELECT * FROM mls_groups WHERE project = ?').get(project)),
-          inviter: {
-            did: invite.from,
-            userId: invite.fromUser,
-            name: invite.fromName,
-          },
-          commsOnly: isComms,
-          gitUrl: isComms ? '' : b.gitUrl || '',
-          branch: isComms ? '' : b.branch || '',
-          targetDir,
-          cloned,
-          setupRan,
-        };
-      }),
-    file
-  );
-
-  let assimilated = null;
-  if (!isComms && targetDir && fs.existsSync(targetDir)) {
-    const candidate = assimilateLdk(targetDir, { project }, file);
-    if (candidate.found) assimilated = candidate;
-  }
-
-  return { ...res, assimilated };
-}
-
-function exportEncryptedPacket(projectInput, options = {}, file = dbPath()) {
-  const project = normalizeProject(projectInput);
-  if (project === 'global') {
-    throw new Error('refusing to export "global" scope in a project packet (prevents cross-project bleed)');
-  }
-  const isComms = isCommsChannel(project);
-  return withDb(
-    (db) =>
-      tx(db, () => {
-        const group = ensureMlsGroupInDb(db, project, options);
-        if (isComms) {
-          crdt.backfillProjectCrdtLogInDb(db, '@comms', undefined, {
-            freshHlc: Boolean(options.freshCommsBackfill),
-            forceRequeue: Boolean(options.forceCommsRequeue),
-          });
-        } else {
-          crdt.backfillProjectCrdtLogInDb(db, project, undefined, {
-            bridgeMessages: Boolean(options.includeMessages),
-            freshHlc: Boolean(options.includeMessages),
-          });
-        }
-        const commsGroup = isComms ? null : ensureMlsGroupInDb(db, '@comms', options);
-        const commsMeta = commsGroup
-          ? {
-              groupId: commsGroup.groupId,
-              epoch: commsGroup.epoch,
-              epochSecret: commsGroup.epochSecret,
-              relays: commsGroup.relays,
-            }
-          : null;
-
-        const sinceHlc = options.sinceHlc || '';
-        const rows = db
-          .prepare('SELECT * FROM crdt_log WHERE project = ? AND hlc > ? ORDER BY hlc ASC')
-          .all(project, sinceHlc);
-
-        const identity = crdt.loadOrCreateIdentity();
-        const rawOps = rows
-          .filter((r) => !options.onlyLocal || r.author_did === identity.did)
-          .map((r) => ({
-            opId: r.op_id,
-            hlc: r.hlc,
-            project: r.project,
-            authorDid: r.author_did,
-            entity: r.entity,
-            recordUid: r.record_uid,
-            payload: JSON.parse(r.payload),
-          }))
-          .filter((op) => {
-            if (op.project !== project) return false;
-            if (isComms) return op.entity === 'message' || op.entity === 'message_tombstone';
-            // Project packets carry ONLY project archival state by default; relay sync passes `includeMessages: true`
-            // so legacy-paired project peers automatically receive messages even before `@comms` converges.
-            if (!options.includeMessages && (op.entity === 'message' || op.entity === 'message_tombstone')) return false;
-            return op.entity !== 'gotcha' || op.payload.scope === project;
-          });
-
-        // Deduplicate by `entity:recordUid`, keeping the latest HLC state for each record
-        const dedupedByRecord = new Map();
-        for (const op of rawOps) {
-          dedupedByRecord.set(`${op.entity}:${op.recordUid}`, op);
-        }
-        const ops = [...dedupedByRecord.values()].sort((a, b) => (a.hlc < b.hlc ? -1 : a.hlc > b.hlc ? 1 : 0));
-        const peerMembers = (group.members || []).filter((m) => m && m.did && m.did !== identity.did);
-        const useLegacyJson =
-          options.legacyJson !== undefined
-            ? Boolean(options.legacyJson)
-            : peerMembers.length > 0
-              ? peerMembers.some((m) => !m.latticeV2)
-              : isComms;
-
-        const envelope = crdt.sealMlsApplicationMessage(
-          group,
-          identity,
-          {
-            project,
-            opCount: ops.length,
-            ops,
-            ...(commsMeta ? { commsGroup: commsMeta } : {}),
-          },
-          { legacyJson: useLegacyJson }
-        );
-
-        // Also build relay-safe chunk envelopes (<= 16 KB raw ops JSON per chunk -> < 28 KB Nostr event)
-        // so public NIP-01 relays with 64 KB frame ceilings accept large initial project syncs.
-        // Sort chunk priority so `message` and `head` ops always ride in Chunk #0 (first frame on the wire),
-        // followed by `gotcha` and `frame` ops in HLC order.
-        const chunkOrderedOps = [...ops].sort((a, b) => {
-          const prio = (e) => (e === 'message' ? 0 : e === 'head' ? 1 : 2);
-          const pa = prio(a.entity);
-          const pb = prio(b.entity);
-          if (pa !== pb) return pa - pb;
-          return a.hlc < b.hlc ? -1 : a.hlc > b.hlc ? 1 : 0;
-        });
-
-        const MAX_CHUNK_JSON_BYTES = 16000;
-        const envelopes = [];
-        let currentChunk = [];
-        let currentBytes = 0;
-        for (const op of chunkOrderedOps) {
-          const opBytes = JSON.stringify(op).length;
-          if (currentChunk.length > 0 && currentBytes + opBytes > MAX_CHUNK_JSON_BYTES) {
-            envelopes.push({
-              maxHlc: currentChunk.reduce((m, x) => (x.hlc > m ? x.hlc : m), ''),
-              envelope: crdt.sealMlsApplicationMessage(
-                group,
-                identity,
-                {
-                  project,
-                  opCount: currentChunk.length,
-                  ops: currentChunk,
-                  ...(commsMeta ? { commsGroup: commsMeta } : {}),
-                },
-                { legacyJson: useLegacyJson }
-              ),
-            });
-            currentChunk = [];
-            currentBytes = 0;
-          }
-          currentChunk.push(op);
-          currentBytes += opBytes;
-        }
-        if (currentChunk.length > 0) {
-          envelopes.push({
-            maxHlc: currentChunk.reduce((m, x) => (x.hlc > m ? x.hlc : m), ''),
-            envelope: crdt.sealMlsApplicationMessage(
-              group,
-              identity,
-              {
-                project,
-                opCount: currentChunk.length,
-                ops: currentChunk,
-                ...(commsMeta ? { commsGroup: commsMeta } : {}),
-              },
-              { legacyJson: useLegacyJson }
-            ),
-          });
-        }
-
-        return {
-          envelope,
-          envelopes,
-          ops,
-          token: `construct://packet/${Buffer.from(JSON.stringify(envelope), 'utf8').toString('base64url')}`,
-          opCount: ops.length,
-          maxHlc: ops.length ? ops[ops.length - 1].hlc : sinceHlc,
-        };
-      }),
-    file
-  );
-}
-
-function importEncryptedPacket(packetInput, file = dbPath()) {
-  let envelope = packetInput;
-  if (typeof packetInput === 'string') {
-    const cleaned = packetInput.trim().replace(/^construct:\/\/packet\//, '');
-    envelope = cleaned.startsWith('{')
-      ? JSON.parse(cleaned)
-      : JSON.parse(Buffer.from(cleaned, 'base64url').toString('utf8'));
-  }
-
-  return withDb(
-    (db) =>
-      tx(db, () => {
-        const groupRow = db.prepare('SELECT * FROM mls_groups WHERE group_id = ?').get(envelope.groupId);
-        if (!groupRow) {
-          throw new Error(`unknown MLS group "${envelope.groupId}" (join the project invite first)`);
-        }
-        const group = crdt.hydrateMlsGroup(groupRow);
-        const decrypted = crdt.openMlsApplicationMessage(group, envelope);
-
-        // Pin newly joined peer's Ed25519 public key into `mls_groups.members` on first verified epoch proof,
-        // and record whether the peer speaks Lattice v2 (`envelope.v >= 2`).
-        const senderIsV2 = Number(envelope.v) >= 2;
-        const existingMember = group.members.find((m) => m.did === envelope.senderDid);
-        if (!existingMember) {
-          const updatedMembers = [
-            ...group.members,
-            {
-              did: envelope.senderDid,
-              userId: 'peer',
-              signPub: envelope.senderSignPub,
-              dhPub: '',
-              latticeV2: senderIsV2,
-            },
-          ];
-          db.prepare('UPDATE mls_groups SET members = ?, updated = ? WHERE group_id = ?').run(
-            JSON.stringify(updatedMembers),
-            nowIso(),
-            group.groupId
-          );
-        } else if (senderIsV2 && !existingMember.latticeV2) {
-          const updatedMembers = group.members.map((m) =>
-            m.did === envelope.senderDid ? { ...m, latticeV2: true } : m
-          );
-          db.prepare('UPDATE mls_groups SET members = ?, updated = ? WHERE group_id = ?').run(
-            JSON.stringify(updatedMembers),
-            nowIso(),
-            group.groupId
-          );
-        }
-
-        if (!isCommsChannel(group.project) && decrypted.commsGroup) {
-          crdt.reconcileCommsGroupInDb(db, group, envelope, decrypted.commsGroup);
-        }
-
-        // Enforce strict project scope boundary: only ops belonging to `group.project` can be applied
-        const applied = crdt.applyCrdtOpsInDb(db, decrypted.ops || [], undefined, group.project);
-        return {
-          project: group.project,
-          senderDid: envelope.senderDid,
-          epoch: envelope.epoch,
-          totalOps: (decrypted.ops || []).length,
-          appliedOps: applied,
-        };
-      }),
-    file
-  );
-}
-
-async function syncProject(projectInput, options = {}, file = dbPath()) {
-  let project = normalizeProject(projectInput);
-  const { group, peerCommsGroups } = withDb((db) => {
-    let row = db.prepare('SELECT * FROM mls_groups WHERE project = ?').get(project);
-    if (!row && project.includes('/')) {
-      const repoBase = project.split('/').pop().toLowerCase();
-      const allGroups = db.prepare('SELECT * FROM mls_groups').all();
-      row = allGroups.find((g) => String(g.project || '').toLowerCase().split('/').pop() === repoBase) || null;
-      if (row) project = row.project;
-    }
-    if (!row) throw new Error(`project "${project}" has no MLS group yet (run "construct invite ${project}" or "construct join <uri>" first)`);
-    const peers = isCommsChannel(project)
-      ? db
-          .prepare("SELECT * FROM mls_groups WHERE project LIKE '@comms/peer/%'")
-          .all()
-          .map((r) => crdt.hydrateMlsGroup(r))
-      : [];
-    return { group: crdt.hydrateMlsGroup(row), peerCommsGroups: peers };
-  }, file);
-
-  const relays = options.relays ? normalizeRefs(options.relays) : group.relays;
-  const { routeTag } = crdt.deriveEpochKeys(group.epochSecret, group.groupId, group.epoch);
-  const fetchTimeoutMs = options.timeoutMs || 2500;
-
-  // 1. Pre-export local CRDT envelopes so their 64-bit blindHash64 fingerprints can ride in the
-  //    1-RTT Rateless IBLT sketch (`IBLT_SYNC`) when contacting relays.
-  const preExported = exportEncryptedPacket(
-    project,
-    {
-      relays,
-      sinceHlc: options.full ? '' : group.lastSyncHlc || '',
-      onlyLocal: true,
-      includeMessages: !isCommsChannel(project),
-      freshCommsBackfill: isCommsChannel(project) && !group.lastSyncHlc,
-      forceCommsRequeue: isCommsChannel(project) && !group.lastSyncHlc,
-    },
-    file
-  );
-  const preEnvs =
-    preExported.opCount > 0 && Array.isArray(preExported.envelopes) && preExported.envelopes.length
-      ? preExported.envelopes.map((c) => c.envelope)
-      : preExported.opCount > 0
-        ? [preExported.envelope]
-        : [];
-  const localHashes64 = preEnvs
-    .map((e) => (e && e.blindHash64 ? BigInt('0x' + e.blindHash64) : 0n))
-    .filter((h) => h !== 0n);
-
-  // Pull and merge remote MLS envelopes from relays via 1-RTT IBLT reconciliation
-  const routeTagsToFetch = [routeTag];
-  for (const pg of peerCommsGroups) {
-    try {
-      const { routeTag: peerTag } = crdt.deriveEpochKeys(pg.epochSecret, pg.groupId, pg.epoch);
-      if (peerTag && !routeTagsToFetch.includes(peerTag)) routeTagsToFetch.push(peerTag);
-    } catch (_) {}
-  }
-
-  const fetchedBatches = await Promise.all(
-    routeTagsToFetch.map((tag, idx) =>
-      relay.fetchEnvelopesFromRelays(relays, tag, fetchTimeoutMs, idx === 0 ? localHashes64 : [])
-    )
-  );
-  const allEnvelopes = [];
-  for (const b of fetchedBatches) {
-    for (const env of b.envelopes || []) allEnvelopes.push(env);
-  }
-
-  let mergedOps = 0;
-  let packetsProcessed = 0;
-
-  for (const env of allEnvelopes) {
-    try {
-      const res = importEncryptedPacket(env, file);
-      mergedOps += res.appliedOps;
-      packetsProcessed++;
-    } catch (_) {
-      // Ignore invalid/foreign packets on the public tag
-    }
-  }
-
-  // Re-read group in case `importEncryptedPacket` converged `@comms` to a new `groupId` / `epochSecret`
-  const activeGroup = withDb((db) => {
-    const r = db.prepare('SELECT * FROM mls_groups WHERE project = ?').get(project);
-    return r ? crdt.hydrateMlsGroup(r) : group;
-  }, file);
-  const activeRelays = options.relays ? normalizeRefs(options.relays) : activeGroup.relays;
-  const { routeTag: activeRouteTag } = crdt.deriveEpochKeys(
-    activeGroup.epochSecret,
-    activeGroup.groupId,
-    activeGroup.epoch
-  );
-
-  // 2. Export and push local CRDT delta since `activeGroup.lastSyncHlc` to relays (chunked for <28KB NIP-01 relay limits)
-  // Notice: when syncing a project group without any new frames/gotchas/heads AND no unbridged messages,
-  // `exportEncryptedPacket` produces `opCount === 0`. However, if our local `@comms` group is solo (not yet paired
-  // with all project members), we still publish the project heartbeat envelope (`commsGroup` metadata) once when
-  // `exported.opCount > 0` or when `options.full` is passed.
-  const exported = exportEncryptedPacket(
-    project,
-    {
-      relays: activeRelays,
-      sinceHlc: options.full ? '' : activeGroup.lastSyncHlc || '',
-      onlyLocal: true,
-      includeMessages: !isCommsChannel(project),
-      freshCommsBackfill: isCommsChannel(project) && !activeGroup.lastSyncHlc,
-      forceCommsRequeue: isCommsChannel(project) && !activeGroup.lastSyncHlc,
-    },
-    file
-  );
-  let pushedOk = 0;
-  const needsCommsHandshake =
-    !isCommsChannel(project) &&
-    exported.opCount === 0 &&
-    withDb((db) => {
-      const cRow = db.prepare("SELECT members FROM mls_groups WHERE project = '@comms'").get();
-      if (!cRow) return true;
-      try {
-        const cMembers = JSON.parse(cRow.members || '[]');
-        return cMembers.length < (activeGroup.members || []).length;
-      } catch (_) {
-        return true;
-      }
-    }, file);
-
-  if (exported.opCount > 0 || needsCommsHandshake) {
-    const rawEnvs =
-      exported.opCount > 0 && Array.isArray(exported.envelopes) && exported.envelopes.length
-        ? exported.envelopes.map((c) => c.envelope)
-        : [exported.envelope];
-    const pubRes = await relay.publishEnvelopesToRelays(activeRelays, activeRouteTag, rawEnvs, options.timeoutMs || 3500);
-    pushedOk = pubRes.results.filter((r) => r.ok).length;
-    if (pushedOk > 0 && exported.maxHlc) {
-      withDb((db) => {
-        db.prepare('UPDATE mls_groups SET last_sync_hlc = ?, updated = ? WHERE project = ?').run(
-          exported.maxHlc,
-          nowIso(),
-          project
-        );
-        // Automatically compact superseded LWW ops in crdt_log while preserving the 64-bit Merkle frontier
-        crdt.compactProjectCrdtLogInDb(db, project);
-      }, file);
-    }
-  }
-
-  // 3. When syncing a project group, also sync the divorced `@comms` personal comms channel if present
-  if (!isCommsChannel(project)) {
-    const hasCommsGroup = withDb(
-      (db) => Boolean(db.prepare("SELECT 1 FROM mls_groups WHERE project = '@comms' LIMIT 1").get()),
-      file
-    );
-    if (hasCommsGroup) {
-      try {
-        const commsRes = await syncProject('@comms', options, file);
-        mergedOps += commsRes.mergedOps || 0;
-      } catch (_) {}
-    }
-  }
-
-  return {
-    project,
-    groupId: activeGroup.groupId,
-    epoch: activeGroup.epoch,
-    relays: activeRelays,
-    packetsFetched: packetsProcessed,
-    mergedOps,
-    pushedOps: exported.opCount,
-    relaysAcked: pushedOk,
-  };
 }
 
 function compactProjectCrdtLog(projectInput, file = dbPath()) {
@@ -3398,9 +2855,37 @@ function assimilateLdk(targetDir, options = {}, file = dbPath()) {
 //   4. Installs `~/.config/opencode/plugins/construct.js`
 //   5. Ensures `~/.config/opencode/active-rom.md` is in `~/.config/opencode/opencode.jsonc` instructions
 //   6. Compiles `active-rom.md` (with New Operator Onboarding active if no user agreement exists yet)
+const { createSyncModule } = require('./sync.ts');
 const { createInstallerModule } = require('./installer.ts');
 const { createGithubModule } = require('./github.ts');
 const { createHudModule } = require('./hud.ts');
+
+const syncMod = createSyncModule({
+  dbPath,
+  withDb,
+  tx,
+  nowIso,
+  expandHome,
+  normalizeProject,
+  isCommsChannel,
+  normalizeRefs,
+  defaultRepoPathInDb,
+  ensureMlsGroupInDb,
+  detectRepoGitMetaInDb,
+  assimilateLdk,
+  crdt,
+  protocol,
+  relay,
+});
+const {
+  createInvite,
+  createInviteBundle,
+  validateGitCloneParams,
+  joinInvite,
+  exportEncryptedPacket,
+  importEncryptedPacket,
+  syncProject,
+} = syncMod;
 
 const installerMod = createInstallerModule({
   dbPath,
@@ -3571,7 +3056,9 @@ module.exports = {
   upgradeConstruct,
   getIdentity,
   createInvite,
+  createInviteBundle,
   joinInvite,
+  resolveCommsChannelForProject,
   validateGitCloneParams,
   exportEncryptedPacket,
   importEncryptedPacket,

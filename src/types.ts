@@ -202,6 +202,8 @@ export interface CourierMessage {
 export interface SendMessageRequest {
   readonly uid?: string;
   readonly project?: string;
+  readonly dir?: string;
+  readonly commsScope?: string;
   readonly fromUser?: string;
   readonly fromRom?: string;
   readonly via?: string;
@@ -238,6 +240,7 @@ export interface MlsGroupRecord {
   readonly members: readonly MlsMember[];
   readonly relays: readonly string[];
   readonly lastSyncHlc: string;
+  readonly commsChannel?: string;
   readonly updated: string;
 }
 
