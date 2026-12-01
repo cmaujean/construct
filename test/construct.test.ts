@@ -2527,10 +2527,11 @@ Found 2026-09-28 (migrated from GEMINI.md). Extended 2026-09-30, see #30.
     assert.equal(bootAfterResolve.activeClaims.length, 0);
     assert.equal(bootAfterResolve.refCollisions.length, 0);
 
-    // Priority 5: Modularized `src/hud.ts`, `src/github.ts`, `src/installer.ts`, and `src/lattice.ts`
+    // Priority 5: Modularized `src/hud.ts`, `src/github.ts`, `src/installer.ts`, `src/sync.ts`, and `src/lattice.ts`
     assert.ok(fs.existsSync(path.join(__dirname, '..', 'src', 'hud.ts')));
     assert.ok(fs.existsSync(path.join(__dirname, '..', 'src', 'github.ts')));
     assert.ok(fs.existsSync(path.join(__dirname, '..', 'src', 'installer.ts')));
+    assert.ok(fs.existsSync(path.join(__dirname, '..', 'src', 'sync.ts')));
     assert.ok(fs.existsSync(path.join(__dirname, '..', 'src', 'lattice.ts')));
     assert.ok(fs.existsSync(path.join(__dirname, '..', 'src', 'types.ts')));
     const storeLineCount = fs.readFileSync(path.join(__dirname, '..', 'src', 'store.ts'), 'utf8').split('\n').length;
@@ -3137,5 +3138,306 @@ console.log("TUI_ISOLATION_OK");
     const tuiRun = spawnSync(bunBin, [tuiHarnessPath], { encoding: 'utf8' });
     assert.equal(tuiRun.status, 0, `tui-session-isolation harness failed:\n${tuiRun.stdout}\n${tuiRun.stderr}`);
     assert.match(tuiRun.stdout, /TUI_ISOLATION_OK/);
+  });
+
+  it('isolates scoped comms across organizations, supports reusable multi-project invite bundles, and enforces --no-comms', async () => {
+    const { DatabaseSync } = require('node:sqlite');
+    const crdtMod = require('../src/crdt.ts');
+    const relaySrv = await store.startLocalRelayServer(0);
+
+    const aliceHome = fs.mkdtempSync(path.join(os.tmpdir(), 'construct-iso-alice-'));
+    const chrisHome = fs.mkdtempSync(path.join(os.tmpdir(), 'construct-iso-chris-'));
+    const davidHome = fs.mkdtempSync(path.join(os.tmpdir(), 'construct-iso-david-'));
+    const andyHome = fs.mkdtempSync(path.join(os.tmpdir(), 'construct-iso-andy-'));
+
+    const savedEnv = {
+      CONSTRUCT_DB: process.env.CONSTRUCT_DB,
+      CONSTRUCT_IDENTITY_FILE: process.env.CONSTRUCT_IDENTITY_FILE,
+      CONSTRUCT_ROM_FILE: process.env.CONSTRUCT_ROM_FILE,
+      CONSTRUCT_SRC_ROOT: process.env.CONSTRUCT_SRC_ROOT,
+      CONSTRUCT_USER: process.env.CONSTRUCT_USER,
+    };
+
+    const switchUserEnv = (homeDir, userId, srcRoot = '') => {
+      store.closeAllDbs();
+      process.env.CONSTRUCT_DB = path.join(homeDir, 'construct.db');
+      process.env.CONSTRUCT_IDENTITY_FILE = path.join(homeDir, 'identity.json');
+      process.env.CONSTRUCT_ROM_FILE = path.join(homeDir, 'active-rom.md');
+      process.env.CONSTRUCT_USER = userId;
+      if (srcRoot) process.env.CONSTRUCT_SRC_ROOT = srcRoot;
+      else delete process.env.CONSTRUCT_SRC_ROOT;
+    };
+
+    const initGitRepo = (dir, remoteUrl = '') => {
+      fs.mkdirSync(dir, { recursive: true });
+      fs.writeFileSync(path.join(dir, 'AGENTS.md'), '# Repo\n', 'utf8');
+      execFileSync('git', ['init', '-b', 'main'], { cwd: dir, stdio: 'ignore' });
+      execFileSync('git', ['config', 'user.email', 'dev@example.com'], { cwd: dir, stdio: 'ignore' });
+      execFileSync('git', ['config', 'user.name', 'Dev'], { cwd: dir, stdio: 'ignore' });
+      execFileSync('git', ['remote', 'add', 'origin', remoteUrl || dir], { cwd: dir, stdio: 'ignore' });
+      execFileSync('git', ['add', '.'], { cwd: dir, stdio: 'ignore' });
+      execFileSync('git', ['commit', '-m', 'init'], { cwd: dir, stdio: 'ignore' });
+    };
+
+    try {
+      const aliceCookimgDir = path.join(aliceHome, 'src', 'psilogi', 'cookimg_app');
+      const aliceBidlogiqRoot = path.join(aliceHome, 'src', 'bidlogiq');
+      const aliceWebAppDir = path.join(aliceBidlogiqRoot, 'web_app');
+      const aliceDeonticDir = path.join(aliceHome, 'src', 'deontic-bidlogiq');
+      initGitRepo(aliceCookimgDir);
+      fs.mkdirSync(aliceBidlogiqRoot, { recursive: true });
+      initGitRepo(aliceWebAppDir);
+      initGitRepo(aliceDeonticDir);
+
+      // 1. Alice pairs with Chris on `psilogi/cookimg_app` (default `@comms` channel)
+      switchUserEnv(aliceHome, 'alice', path.join(aliceHome, 'src'));
+      store.setUser('alice', { name: 'Alice', osUsers: 'alice', workspaceRoot: path.join(aliceHome, 'src'), active: true });
+      store.setHead('bidlogiq', { repo: aliceBidlogiqRoot, state: 'Umbrella active', next: 'Onboard Bidlogiq devs' });
+      store.setHead('bidlogiq/web_app', { repo: aliceWebAppDir, state: 'Web app active' });
+      store.setHead('BIDLOGIQPTYLTD/deontic', { repo: aliceDeonticDir, state: 'Deontic active' });
+
+      const chrisInvite = store.createInvite('psilogi/cookimg_app', { relays: relaySrv.url, repoDir: aliceCookimgDir });
+      assert.equal(chrisInvite.commsChannel, '@comms');
+
+      store.recordFrame({ project: 'psilogi/cookimg_app', kind: 'finding', summary: 'Chris-only cookimg finding' });
+      const cookimgMsg = store.sendMessage({
+        project: 'psilogi/cookimg_app',
+        to: 'chris',
+        via: 'random',
+        body: 'Private cookimg dispatch for Chris only',
+      });
+      await store.syncProject('psilogi/cookimg_app');
+
+      // Chris joins `psilogi/cookimg_app`
+      switchUserEnv(chrisHome, 'chris');
+      store.setUser('chris', { name: 'Chris', osUsers: 'chris', active: true });
+      const chrisDir = path.join(chrisHome, 'cookimg_app');
+      store.joinInvite(chrisInvite.inviteUri, { targetDir: chrisDir });
+      await store.syncProject('psilogi/cookimg_app');
+      assert.ok(
+        store.listMessages().some((m) => m.uid === cookimgMsg.uid),
+        'Chris must receive his cookimg_app @comms message'
+      );
+
+      // 2. Alice creates ONE scoped bundle invite for David & Andy (`commsScope: 'bidlogiq'`)
+      switchUserEnv(aliceHome, 'alice', path.join(aliceHome, 'src'));
+      const bqBundle = store.createInvite('bidlogiq,bidlogiq/web_app,BIDLOGIQPTYLTD/deontic', {
+        commsScope: 'bidlogiq',
+        relays: relaySrv.url,
+      });
+      assert.equal(bqBundle.bundle, true);
+      assert.equal(bqBundle.commsChannel, '@comms/scope/bidlogiq');
+      assert.deepEqual(bqBundle.projects, ['bidlogiq', 'bidlogiq/web_app', 'BIDLOGIQPTYLTD/deontic']);
+
+      // Verify the bundle invite URI does NOT carry Alice's default `@comms` groupId/secret
+      const parsedBundle = crdtMod.parseAndVerifyDidCommInvite(bqBundle.inviteUri);
+      assert.equal(parsedBundle.body.goal_code, 'construct.mls.join.bundle');
+      assert.equal(parsedBundle.body.commsGroup.channel, '@comms/scope/bidlogiq');
+      assert.notEqual(parsedBundle.body.commsGroup.groupId, chrisInvite.commsGroupId);
+
+      store.recordFrame({ project: 'bidlogiq', kind: 'decision', summary: 'Bidlogiq architecture locked' });
+      store.recordFrame({ project: 'BIDLOGIQPTYLTD/deontic', kind: 'finding', summary: 'Deontic ZKP milestone' });
+      const bqMsg = store.sendMessage({
+        project: 'bidlogiq',
+        to: 'david',
+        via: 'corwin',
+        body: 'Welcome to Bidlogiq scoped comms, David and Andy!',
+      });
+
+      // Verify exporting `psilogi/cookimg_app` does NOT leak `bqMsg`, and exporting `bidlogiq` does NOT leak `cookimgMsg`
+      const cookimgBridgePkt = store.exportEncryptedPacket('psilogi/cookimg_app', { includeMessages: true });
+      assert.equal(
+        cookimgBridgePkt.ops.some((op) => op.entity === 'message' && op.recordUid === bqMsg.uid),
+        false,
+        'psilogi/cookimg_app must NEVER bridge Bidlogiq scoped messages'
+      );
+      const bqBridgePkt = store.exportEncryptedPacket('bidlogiq', { includeMessages: true });
+      assert.equal(
+        bqBridgePkt.ops.some((op) => op.entity === 'message' && op.recordUid === cookimgMsg.uid),
+        false,
+        'bidlogiq must NEVER bridge psilogi/cookimg_app @comms messages'
+      );
+      assert.equal(bqBridgePkt.envelope.project || 'bidlogiq', 'bidlogiq');
+
+      await store.syncProject('bidlogiq');
+      await store.syncProject('BIDLOGIQPTYLTD/deontic');
+
+      // 3. David joins using the single bundle URI (`--no-clone` workspace mode)
+      switchUserEnv(davidHome, 'david');
+      store.setUser('david', { name: 'David', osUsers: 'david', active: true });
+      const davidWorkspace = path.join(davidHome, 'bidlogiq');
+      fs.mkdirSync(davidWorkspace, { recursive: true });
+      const davidJoin = store.joinInvite(bqBundle.inviteUri, { targetDir: davidWorkspace, clone: false });
+      assert.equal(davidJoin.bundle, true);
+      assert.equal(davidJoin.projects.length, 3);
+      assert.equal(davidJoin.commsChannel, '@comms/scope/bidlogiq');
+
+      // Verify David's mls_groups has `@comms/scope/bidlogiq` and ZERO `@comms` row
+      store.closeAllDbs();
+      const davidDb = new DatabaseSync(path.join(davidHome, 'construct.db'), { readOnly: true });
+      const davidDefaultComms = davidDb.prepare("SELECT * FROM mls_groups WHERE project = '@comms'").get();
+      const davidScopedComms = davidDb.prepare("SELECT * FROM mls_groups WHERE project = '@comms/scope/bidlogiq'").get();
+      davidDb.close();
+      assert.equal(davidDefaultComms, undefined, 'David must NOT receive default @comms key');
+      assert.ok(davidScopedComms, 'David must receive @comms/scope/bidlogiq key');
+
+      await store.syncProject('bidlogiq');
+      await store.syncProject('BIDLOGIQPTYLTD/deontic');
+      await store.syncProject('comms');
+
+      assert.ok(
+        store.listMessages().some((m) => m.uid === bqMsg.uid),
+        'David must receive the Bidlogiq scoped Courier message'
+      );
+      assert.equal(
+        store.listMessages().some((m) => m.uid === cookimgMsg.uid),
+        false,
+        'David must NEVER receive Chris cookimg_app messages'
+      );
+      assert.equal(store.getTape({ project: 'psilogi/cookimg_app' }).length, 0);
+      assert.equal(store.getTape({ project: 'BIDLOGIQPTYLTD/deontic' }).length, 1);
+
+      // 4. Andy reuses the EXACT SAME bundle URI (must succeed & stay isolated from Chris)
+      switchUserEnv(andyHome, 'andy');
+      store.setUser('andy', { name: 'Andy', osUsers: 'andy', active: true });
+      const andyWorkspace = path.join(andyHome, 'bidlogiq');
+      fs.mkdirSync(andyWorkspace, { recursive: true });
+      const andyJoin = store.joinInvite(bqBundle.inviteUri, { targetDir: andyWorkspace, clone: false });
+      assert.equal(andyJoin.bundle, true);
+      assert.equal(andyJoin.commsChannel, '@comms/scope/bidlogiq');
+      await store.syncProject('bidlogiq');
+      assert.ok(store.listMessages().some((m) => m.uid === bqMsg.uid), 'Andy must receive Bidlogiq message via reused invite');
+      assert.equal(store.listMessages().some((m) => m.uid === cookimgMsg.uid), false, 'Andy must NEVER see Chris messages');
+
+      // Andy replies on Bidlogiq scoped comms
+      const andyMsgOnDavid = store.listMessages().find((m) => m.uid === bqMsg.uid);
+      store.replyMessage(andyMsgOnDavid.id, 'Andy joined Bidlogiq and synced clean!', { via: 'fiona' });
+      await store.syncProject('bidlogiq');
+
+      // 5. Chris syncs `psilogi/cookimg_app` and `comms`: MUST have ZERO Bidlogiq messages or frames
+      switchUserEnv(chrisHome, 'chris');
+      await store.syncProject('psilogi/cookimg_app');
+      await store.syncProject('comms');
+      assert.equal(
+        store.listMessages().some((m) => m.uid === bqMsg.uid),
+        false,
+        'Chris must NEVER receive Bidlogiq scoped messages'
+      );
+      assert.equal(store.getTape({ project: 'bidlogiq' }).length, 0);
+
+      // 6. Alice syncs `bidlogiq` and sees Andy's reply while keeping `@comms` distinct from `@comms/scope/bidlogiq`
+      switchUserEnv(aliceHome, 'alice', path.join(aliceHome, 'src'));
+      await store.syncProject('bidlogiq');
+      const aliceMsgs = store.listMessages();
+      const aliceBqMsg = aliceMsgs.find((m) => m.uid === bqMsg.uid);
+      assert.equal(aliceBqMsg.status, 'replied');
+      assert.equal(aliceBqMsg.replyBody, 'Andy joined Bidlogiq and synced clean!');
+
+      // 7. Adversarial boundary checks:
+      // (a) Spoofed `commsGroup` claiming channel '@comms' inside a `bidlogiq` packet must NOT overwrite Alice's `@comms`
+      store.closeAllDbs();
+      const aliceDbRW = new DatabaseSync(path.join(aliceHome, 'construct.db'));
+      const aliceDefaultBefore = aliceDbRW.prepare("SELECT group_id, epoch_secret FROM mls_groups WHERE project = '@comms'").get();
+      const aliceScopedBefore = aliceDbRW
+        .prepare("SELECT group_id, epoch_secret FROM mls_groups WHERE project = '@comms/scope/bidlogiq'")
+        .get();
+      const aliceBqGroup = crdtMod.hydrateMlsGroup(aliceDbRW.prepare("SELECT * FROM mls_groups WHERE project = 'bidlogiq'").get());
+      const aliceId = store.getIdentity();
+      crdtMod.reconcileCommsGroupInDb(
+        aliceDbRW,
+        aliceBqGroup,
+        { senderDid: aliceId.did, senderSignPub: aliceId.signPub, v: 2 },
+        { channel: '@comms', groupId: 'z-evil-spoofed-group-id', epoch: 999, epochSecret: 'ZXZpbA==' }
+      );
+      const aliceDefaultAfter = aliceDbRW.prepare("SELECT group_id, epoch_secret FROM mls_groups WHERE project = '@comms'").get();
+      const aliceScopedAfter = aliceDbRW
+        .prepare("SELECT group_id, epoch_secret FROM mls_groups WHERE project = '@comms/scope/bidlogiq'")
+        .get();
+      assert.deepEqual(aliceDefaultAfter, aliceDefaultBefore, 'spoofed @comms reconcile on scoped project must not mutate @comms');
+      assert.deepEqual(aliceScopedAfter, aliceScopedBefore, 'spoofed @comms reconcile must not overwrite @comms/scope/bidlogiq');
+
+      // (b) Forged message op inside `@comms/scope/bidlogiq` claiming `commsChannel: '@comms'` must be rejected
+      const aliceScopedRow = crdtMod.hydrateMlsGroup(
+        aliceDbRW.prepare("SELECT * FROM mls_groups WHERE project = '@comms/scope/bidlogiq'").get()
+      );
+      const forgedScopedOpEnv = crdtMod.sealMlsApplicationMessage(aliceScopedRow, aliceId, {
+        project: '@comms/scope/bidlogiq',
+        opCount: 1,
+        ops: [
+          {
+            opId: `${crdtMod.nextHlc(aliceId.did)}:message:forged-cross-scope`,
+            hlc: crdtMod.nextHlc(aliceId.did),
+            project: '@comms/scope/bidlogiq',
+            authorDid: aliceId.did,
+            entity: 'message',
+            recordUid: 'forged-cross-scope',
+            payload: {
+              uid: 'forged-cross-scope',
+              hlc: crdtMod.nextHlc(aliceId.did),
+              project: 'psilogi/cookimg_app',
+              commsChannel: '@comms',
+              fromUser: 'evil',
+              fromRom: 'brand',
+              fromDid: aliceId.did,
+              toUser: 'alice',
+              body: 'Cross-scope injection attempt',
+            },
+          },
+        ],
+      });
+      aliceDbRW.close();
+      const forgedScopedRes = store.importEncryptedPacket(forgedScopedOpEnv);
+      assert.equal(forgedScopedRes.appliedOps, 0, 'cross-scope message injection must be rejected');
+
+      // 8. `--no-comms` invite mode: omits commsGroup, rejects sendMessage on that project, and exports 0 messages
+      const noCommsRepoDir = path.join(aliceHome, 'src', 'acme', 'strict_tape_only');
+      initGitRepo(noCommsRepoDir);
+      const noCommsInvite = store.createInvite('acme/strict_tape_only', {
+        noComms: true,
+        relays: relaySrv.url,
+        repoDir: noCommsRepoDir,
+      });
+      assert.equal(noCommsInvite.noComms, true);
+      assert.equal(noCommsInvite.commsChannel, '');
+      assert.equal(noCommsInvite.commsGroupId, '');
+      const parsedNoComms = crdtMod.parseAndVerifyDidCommInvite(noCommsInvite.inviteUri);
+      assert.equal(parsedNoComms.body.noComms, true);
+      assert.equal(parsedNoComms.body.commsGroup, null);
+      assert.throws(
+        () => store.sendMessage({ project: 'acme/strict_tape_only', to: 'david', body: 'Should fail' }),
+        /comms is disabled/
+      );
+      const noCommsPkt = store.exportEncryptedPacket('acme/strict_tape_only', { includeMessages: true });
+      assert.equal(noCommsPkt.ops.some((op) => op.entity === 'message'), false);
+
+      // 9. CLI end-to-end bundle invite + join --no-clone + scoped msg
+      const cliInv = spawnSync(
+        process.execPath,
+        [CLI, 'invite', 'bidlogiq,bidlogiq/web_app', '--comms-scope', 'bidlogiq', '--json'],
+        {
+          env: {
+            ...process.env,
+            CONSTRUCT_DB: path.join(aliceHome, 'construct.db'),
+            CONSTRUCT_IDENTITY_FILE: path.join(aliceHome, 'identity.json'),
+            CONSTRUCT_ROM_FILE: path.join(aliceHome, 'active-rom.md'),
+          },
+          encoding: 'utf8',
+        }
+      );
+      assert.equal(cliInv.status, 0, cliInv.stderr);
+      const cliInvJson = JSON.parse(cliInv.stdout);
+      assert.equal(cliInvJson.bundle, true);
+      assert.equal(cliInvJson.commsChannel, '@comms/scope/bidlogiq');
+    } finally {
+      store.closeAllDbs();
+      await relaySrv.close();
+      for (const d of [aliceHome, chrisHome, davidHome, andyHome]) {
+        fs.rmSync(d, { recursive: true, force: true });
+      }
+      for (const [k, v] of Object.entries(savedEnv)) {
+        if (v === undefined) delete process.env[k];
+        else process.env[k] = v;
+      }
+    }
   });
 });

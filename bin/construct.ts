@@ -49,8 +49,8 @@ PERSON-TO-PERSON COURIER COMMS & ENCRYPTED CRDT SYNC
   ack <id> | hide-msg <id> | purge-msg     Acknowledge, hide from HUD, or obliterate message(s) via tombstone
   drop [<proj>] --to <user> [--git-diff]   Send an encrypted file or git-diff patch drop over Comms
   apply-drop <msg_id> [--apply]            Write or git-apply an incoming encrypted patch drop
-  invite [comms | <project>]               Generate a signed 256-bit AEAD out-of-band invitation URI
-  join "<construct://invite/...>"          Verify and join a project or @comms invite (auto-clones repo)
+  invite [comms | <proj1,proj2>]          Generate a signed 256-bit AEAD invite or multi-repo bundle URI
+  join "<construct://invite/...>"          Verify and join a project, bundle, or scoped @comms invite
   sync [<project> | comms]                 Live 1-RTT IBLT set reconciliation + rANS CRDT merge over relays
   compact <project>                        Compact superseded LWW CRDT ops while preserving Merkle frontier
   bench-lattice [--ops 40]                 Run empirical benchmark (Legacy JSON/REQ vs Causal Lattice)
@@ -479,15 +479,17 @@ EXAMPLES
   construct msg (alias: ask) - Send an encrypted person-to-person Courier message
 
 SYNOPSIS
-  construct msg --to <user> [--via <courier_rom>] [--project <proj>] "<in-character message>"
+  construct msg --to <user> [--via <courier_rom>] [--project <proj>] [--comms-scope <scope>] "<in-character message>"
   /construct msg --to <user> [--via <courier_rom>] "<message>"
 
 OPTIONS
-  --to <user>         Recipient operator ID (required, e.g. mike)
-  --via <rom>         Courier specialist ROM to deliver the cameo (e.g. toot, smeagol, death, moist)
-  --project <proj>    Optional project label (routes over @comms and shared groups automatically)
-  --session <id>      Source session ID
-  --json              Emit machine-readable JSON result
+  --to <user>            Recipient operator ID (required, e.g. mike)
+  --via <rom>            Courier specialist ROM to deliver the cameo (e.g. toot, smeagol, death, moist)
+  --project <proj>       Optional project label (defaults to cwd project; routes via its bound comms scope)
+  --comms-scope <scope>  Optional isolated comms scope slug (e.g. bidlogiq -> @comms/scope/bidlogiq)
+  --dir <repo_dir>       Directory to resolve the project key from when --project is omitted
+  --session <id>         Source session ID
+  --json                 Emit machine-readable JSON result
 
 EXAMPLES
   construct msg --to mike --via smeagol "We merged PR #4 into main, precious!"
@@ -590,18 +592,34 @@ DESCRIPTION
   paired project groups, merges HLC-CRDT operations, and pushes new local delta operations.`,
 
   invite: `NAME
-  construct invite - Generate a signed out-of-band project or @comms invitation URI
+  construct invite - Generate a signed out-of-band project, bundle, or @comms invitation URI
 
 SYNOPSIS
-  construct invite [comms | <project>] [--relays wss://...] [--dir <repo_dir>] [--git-url <url>] [--branch <name>] [--setup "<cmd>"] [--json]
-  /construct invite [comms | <project>]`,
+  construct invite [comms | <proj1,proj2,...>] [--comms-scope <slug> | --no-comms] [--relays wss://...] [--dir <repo_dir>] [--git-url <url>] [--branch <name>] [--setup "<cmd>"] [--json]
+  /construct invite [comms | <project>]
+
+OPTIONS
+  --comms-scope <slug>  Bind invite to an isolated comms channel (@comms/scope/<slug>) instead of default @comms
+  --no-comms            Disable @comms bundling/bridging for this project or bundle (project tape/gotchas only)
+  --projects <list>     Comma-separated project keys to pack into one multi-project invite bundle
+  --relays <urls>       Comma-separated WebSocket relay URLs
+  --dir <repo_dir>      Source repo path for single-project git metadata detection
+  --git-url <url>       Override detected git remote URL
+  --branch <name>       Override detected git branch
+  --setup "<cmds>"      Optional comma-separated setup commands
+  --json                Emit machine-readable JSON result`,
 
   join: `NAME
-  construct join - Verify and join a Construct invitation URI (with auto git-clone)
+  construct join - Verify and join a Construct invitation URI or multi-project bundle (with auto git-clone)
 
 SYNOPSIS
-  construct join "<construct://invite/...>" [--dir <target_clone_dir>] [--json]
-  /construct join "<construct://invite/...>"`,
+  construct join "<construct://invite/...>" [--dir <target_dir_or_workspace>] [--no-clone] [--json]
+  /construct join "<construct://invite/...>"
+
+OPTIONS
+  --dir <path>          Target clone path (single invite) or parent workspace folder (bundle invite)
+  --no-clone            Register MLS groups without running git clone for missing repositories
+  --json                Emit machine-readable JSON result`,
 
   did: `NAME
   construct did (alias: identity) - Display local W3C did:key cryptographic identity
@@ -728,6 +746,10 @@ const OPTIONS = {
   'git-diff': { type: 'boolean' },
   apply: { type: 'boolean' },
   relays: { type: 'string' },
+  'comms-scope': { type: 'string' },
+  'no-comms': { type: 'boolean' },
+  'no-clone': { type: 'boolean' },
+  projects: { type: 'string' },
   'git-url': { type: 'string' },
   branch: { type: 'string' },
   setup: { type: 'string' },
@@ -1997,14 +2019,26 @@ async function main(argv) {
         project = rest[0];
         bodyParts = rest.slice(1);
       }
+      if (!project) {
+        project = store.resolveProjectFromDir(o.dir || process.cwd()) || '';
+      }
       const body = bodyParts.join(' ');
       if (!body || !o.to) {
         throw new Error('usage: construct msg --to <user> [--via <messenger>] "<in-character message>"');
       }
-      const m = store.sendMessage({ project, to: o.to, via: o.via || o.rom, sessionId: o.session, body });
+      const m = store.sendMessage({
+        project,
+        dir: o.dir || process.cwd(),
+        commsScope: o['comms-scope'],
+        to: o.to,
+        via: o.via || o.rom,
+        sessionId: o.session,
+        body,
+      });
       if (process.env.CONSTRUCT_NO_AUTOSYNC !== '1') {
         try {
-          await store.syncProject('comms');
+          const ch = o['comms-scope'] ? store.resolveCommsChannelForProject(m.project) : store.resolveCommsChannelForProject(m.project);
+          await store.syncProject(ch || 'comms');
         } catch (_) {}
         try {
           store.generateDashboardHtml();
@@ -2022,7 +2056,8 @@ async function main(argv) {
       const m = store.replyMessage(msgId, replyBody, { via: o.via || o.rom, sessionId: o.session });
       if (process.env.CONSTRUCT_NO_AUTOSYNC !== '1') {
         try {
-          await store.syncProject('comms');
+          const ch = store.resolveCommsChannelForProject(m.project);
+          await store.syncProject(ch || 'comms');
         } catch (_) {}
         try {
           store.generateDashboardHtml();
@@ -2039,7 +2074,8 @@ async function main(argv) {
       const m = store.seenMessage(rest[0]);
       if (process.env.CONSTRUCT_NO_AUTOSYNC !== '1') {
         try {
-          await store.syncProject('comms');
+          const ch = store.resolveCommsChannelForProject(m.project);
+          await store.syncProject(ch || 'comms');
         } catch (_) {}
         try {
           store.generateDashboardHtml();
@@ -2055,7 +2091,8 @@ async function main(argv) {
       const m = store.ackMessage(rest[0]);
       if (process.env.CONSTRUCT_NO_AUTOSYNC !== '1') {
         try {
-          await store.syncProject('comms');
+          const ch = store.resolveCommsChannelForProject(m.project);
+          await store.syncProject(ch || 'comms');
         } catch (_) {}
         try {
           store.generateDashboardHtml();
@@ -2143,31 +2180,46 @@ async function main(argv) {
     }
 
     case 'invite': {
-      const targetProj = rest[0] || 'comms';
+      const targetProj = o.projects || rest[0] || 'comms';
       const res = store.createInvite(targetProj, {
         repoDir: o.dir,
         relays: o.relays,
+        commsScope: o['comms-scope'],
+        noComms: Boolean(o['no-comms']),
         gitUrl: o['git-url'],
         branch: o.branch,
         setup: o.setup,
       });
       if (o.json) console.log(JSON.stringify(res, null, 2));
-      else {
+      else if (res.bundle) {
+        const commsStr = res.noComms ? 'comms=disabled' : `comms=${res.commsChannel}`;
+        console.log(
+          `Signed Epoch-Keyed AEAD Bundle Invite for ${res.projects.length} project(s) [${res.projects.join(', ')}] (${commsStr}):\n${res.inviteUri}`
+        );
+      } else {
         const gitInfo = res.gitUrl ? ` | repo: ${res.gitUrl}${res.branch ? `#${res.branch}` : ''}` : '';
-        console.log(`Signed Epoch-Keyed AEAD Invite for ${res.project} (group ${res.groupId}, epoch ${res.epoch}${gitInfo}):\n${res.inviteUri}`);
+        const commsStr = res.noComms ? ' | comms=disabled' : res.commsChannel && res.commsChannel !== '@comms' ? ` | comms=${res.commsChannel}` : '';
+        console.log(`Signed Epoch-Keyed AEAD Invite for ${res.project} (group ${res.groupId}, epoch ${res.epoch}${gitInfo}${commsStr}):\n${res.inviteUri}`);
       }
       return 0;
     }
 
     case 'join': {
-      if (!rest[0]) throw new Error('usage: construct join <construct://invite/...> [--dir <target_dir>]');
-      const res = store.joinInvite(rest[0], { targetDir: o.dir });
+      if (!rest[0]) throw new Error('usage: construct join <construct://invite/...> [--dir <target_dir>] [--no-clone]');
+      const res = store.joinInvite(rest[0], { targetDir: o.dir, clone: !o['no-clone'] });
       if (o.json) console.log(JSON.stringify(res, null, 2));
-      else {
+      else if (res.bundle) {
+        const commsStr = res.noComms ? 'comms=disabled' : `comms=${res.commsChannel}`;
+        const projList = res.projects.map((p) => p.project).join(', ');
+        console.log(
+          `joined bundle of ${res.projects.length} MLS group(s) [${projList}] (${commsStr}, invited by ${res.inviter.name} [${res.inviter.did}])`
+        );
+      } else {
         const cloneInfo = res.cloned ? ` | cloned ${res.gitUrl} -> ${res.targetDir}` : '';
         const ldkInfo = res.assimilated?.found ? ` | assimilated ${res.assimilated.gotchasImported} LDK gotcha(s)` : '';
+        const commsStr = res.noComms ? ' | comms=disabled' : res.commsChannel && res.commsChannel !== '@comms' ? ` | comms=${res.commsChannel}` : '';
         console.log(
-          `joined MLS group ${res.group.groupId} for "${res.group.project}" (epoch ${res.group.epoch}, invited by ${res.inviter.name} [${res.inviter.did}]${cloneInfo}${ldkInfo})`
+          `joined MLS group ${res.group.groupId} for "${res.group.project}" (epoch ${res.group.epoch}, invited by ${res.inviter.name} [${res.inviter.did}]${cloneInfo}${ldkInfo}${commsStr})`
         );
       }
       return 0;

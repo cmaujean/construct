@@ -876,7 +876,7 @@ construct invite acme/alpha_app
 # Bob joins (auto-clones repo if missing &amp; syncs tape/gotchas)
 construct join "construct://invite/eyJ...#..." --dir ~/src/alpha_app
 construct sync acme/alpha_app</pre>
-      <p style="font-size:13.5px;color:var(--muted);">Syncs <code>frames</code>, project <code>gotchas</code>, <code>heads</code>, and person-to-person Courier <code>messages</code> for <code>acme/alpha_app</code> while enforcing strict per-project isolation (zero bleed from your other private repos or global gotchas).</p>
+      <p style="font-size:13.5px;color:var(--muted);">Syncs <code>frames</code>, project <code>gotchas</code>, <code>heads</code>, and person-to-person Courier <code>messages</code> for <code>acme/alpha_app</code> while enforcing strict per-project isolation (zero bleed from your other private repos or global gotchas). Use comma-separated bundles (<code>construct invite repoA,repoB --comms-scope org</code>) to onboard multiple repos with one URI and isolate org comms under <code>@comms/scope/&lt;slug&gt;</code> (or <code>--no-comms</code> to omit comms).</p>
     </div>
     <div class="rom-card" style="margin:0;">
       <h3 style="margin-top:0;color:var(--ok);">Mode B: Non-Collaborator Personal Comms (<code>construct invite comms</code>)</h3>

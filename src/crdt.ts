@@ -370,9 +370,61 @@ function unwrapInviteEpochSecret(wrapped, wrapSeedBytes, groupId) {
   return Buffer.concat([decipher.update(ct), decipher.final()]).toString('utf8');
 }
 
+function isPeerCommsChannel(proj: string): boolean {
+  const s = String(proj || '').trim().toLowerCase();
+  return s.startsWith('@comms/peer/') || /^@comms\/scope\/[^/]+\/peer\//i.test(s);
+}
+
+function isScopedCommsChannel(proj: string): boolean {
+  const s = String(proj || '').trim().toLowerCase();
+  return /^@comms\/scope\/[a-z0-9._-]+$/i.test(s);
+}
+
+function normalizeCommsScope(scopeInput: unknown): string | null {
+  if (scopeInput === undefined || scopeInput === null) return null;
+  const raw = String(scopeInput).trim().toLowerCase();
+  if (!raw || raw === 'none' || raw === 'off' || raw === 'false') return '';
+  if (raw === 'default' || raw === 'global' || raw === '@comms' || raw === 'comms') return '@comms';
+  let slug = raw;
+  if (slug.startsWith('@comms/scope/')) slug = slug.slice('@comms/scope/'.length);
+  else if (slug.startsWith('comms/scope/')) slug = slug.slice('comms/scope/'.length);
+  else if (slug.startsWith('@comms/')) slug = slug.slice('@comms/'.length);
+  else if (slug.startsWith('comms/')) slug = slug.slice('comms/'.length);
+  if (!slug || slug === 'peer' || slug.startsWith('peer/') || !/^[a-z0-9._-]+$/.test(slug)) {
+    throw new Error(`invalid comms scope "${scopeInput}" (use a simple slug like "bidlogiq", "default", or "none")`);
+  }
+  return `@comms/scope/${slug}`;
+}
+
+function resolveProjectCommsChannelInDb(db: DatabaseSync, projectInput: string): string {
+  const raw = String(projectInput || '').trim();
+  if (!raw || raw.toLowerCase() === 'global') return '@comms';
+  const lower = raw.toLowerCase();
+  if (lower === 'comms' || lower === '@comms') return '@comms';
+  if (isScopedCommsChannel(lower) || isPeerCommsChannel(lower)) return lower;
+  if (lower.startsWith('comms/scope/')) return `@${lower}`;
+
+  const rows = db
+    .prepare("SELECT project, comms_channel FROM mls_groups WHERE project NOT LIKE '@comms%'")
+    .all() as Array<{ project: string; comms_channel?: string | null }>;
+  const exact = rows.find((r) => String(r.project).toLowerCase() === lower);
+  if (exact) {
+    return exact.comms_channel === null || exact.comms_channel === undefined ? '@comms' : String(exact.comms_channel);
+  }
+  if (lower.includes('/')) {
+    const base = lower.split('/').pop() || '';
+    const byBase = rows.find((r) => (String(r.project).toLowerCase().split('/').pop() || '') === base);
+    if (byBase) {
+      return byBase.comms_channel === null || byBase.comms_channel === undefined ? '@comms' : String(byBase.comms_channel);
+    }
+  }
+  return '@comms';
+}
+
 // Create a signed DIDComm v2 Out-of-Band (OOB) Invitation bundling the MLS group welcome credentials
 // (with `epochSecret` AEAD-wrapped via X25519 ECDH or an out-of-band fragment key `#ik=...`) and
-// repository bootstrap metadata (`gitUrl`, `branch`, `setupCommands`).
+// repository bootstrap metadata (`gitUrl`, `branch`, `setupCommands`). Supports single-project invites
+// (`construct.mls.join`) and multi-project bundle invites (`construct.mls.join.bundle`).
 function createDidCommInvite(group, identity, inviterUser, repoMeta = {}) {
   let wrapSeedBytes;
   let fragmentSuffix = '';
@@ -396,10 +448,26 @@ function createDidCommInvite(group, identity, inviterUser, repoMeta = {}) {
     fragmentSuffix = `#${wrapSeedBytes.toString('base64url')}`;
   }
 
-  const encryptedEpochSecret = wrapInviteEpochSecret(group.epochSecret, wrapSeedBytes, group.groupId);
+  const isBundle = Array.isArray(repoMeta.projects) && repoMeta.projects.length > 0;
+  const encryptedEpochSecret = isBundle
+    ? ''
+    : wrapInviteEpochSecret(group.epochSecret, wrapSeedBytes, group.groupId);
+  const bundledProjects = isBundle
+    ? repoMeta.projects.map((p) => ({
+        project: p.project,
+        gitUrl: p.gitUrl || '',
+        branch: p.branch || '',
+        setupCommands: Array.isArray(p.setupCommands) ? p.setupCommands : [],
+        groupId: p.groupId,
+        epoch: p.epoch,
+        encryptedEpochSecret: wrapInviteEpochSecret(p.epochSecret, wrapSeedBytes, p.groupId),
+      }))
+    : undefined;
+
   let encryptedCommsGroup = null;
-  if (repoMeta.commsGroup && repoMeta.commsGroup.groupId && repoMeta.commsGroup.epochSecret) {
+  if (!repoMeta.noComms && repoMeta.commsGroup && repoMeta.commsGroup.groupId && repoMeta.commsGroup.epochSecret) {
     encryptedCommsGroup = {
+      channel: repoMeta.commsGroup.channel || repoMeta.commsChannel || '@comms',
       groupId: repoMeta.commsGroup.groupId,
       epoch: repoMeta.commsGroup.epoch || 1,
       encryptedEpochSecret: wrapInviteEpochSecret(
@@ -410,6 +478,10 @@ function createDidCommInvite(group, identity, inviterUser, repoMeta = {}) {
     };
   }
 
+  const commsChannel = repoMeta.noComms
+    ? ''
+    : String(encryptedCommsGroup?.channel || repoMeta.commsChannel || '@comms').toLowerCase();
+
   const payload = {
     type: 'https://didcomm.org/out-of-band/2.0/invitation',
     id: crypto.randomUUID(),
@@ -417,16 +489,19 @@ function createDidCommInvite(group, identity, inviterUser, repoMeta = {}) {
     fromUser: inviterUser?.id || 'unknown',
     fromName: inviterUser?.name || 'Unknown',
     body: {
-      goal_code: 'construct.mls.join',
-      project: group.project,
-      commsOnly: Boolean(repoMeta.commsOnly),
-      gitUrl: repoMeta.gitUrl || '',
-      branch: repoMeta.branch || '',
-      setupCommands: Array.isArray(repoMeta.setupCommands) ? repoMeta.setupCommands : [],
-      groupId: group.groupId,
-      epoch: group.epoch,
+      goal_code: isBundle ? 'construct.mls.join.bundle' : 'construct.mls.join',
+      project: isBundle ? bundledProjects[0].project : group.project,
+      ...(isBundle ? { projects: bundledProjects } : {}),
+      commsOnly: isBundle ? false : Boolean(repoMeta.commsOnly),
+      noComms: Boolean(repoMeta.noComms),
+      commsChannel,
+      gitUrl: isBundle ? '' : repoMeta.gitUrl || '',
+      branch: isBundle ? '' : repoMeta.branch || '',
+      setupCommands: isBundle ? [] : Array.isArray(repoMeta.setupCommands) ? repoMeta.setupCommands : [],
+      groupId: isBundle ? bundledProjects[0].groupId : group.groupId,
+      epoch: isBundle ? bundledProjects[0].epoch : group.epoch,
       wrapMode,
-      encryptedEpochSecret,
+      ...(isBundle ? {} : { encryptedEpochSecret }),
       commsGroup: encryptedCommsGroup,
       relays: group.relays,
       inviterMember: {
@@ -471,7 +546,12 @@ function parseAndVerifyDidCommInvite(inviteUri, recipientIdentity = null) {
     throw new Error('invite signer DID mismatch');
   }
 
-  if (payload.body && payload.body.encryptedEpochSecret && !payload.body.epochSecret) {
+  const hasEncryptedProjects =
+    payload.body && Array.isArray(payload.body.projects) && payload.body.projects.some((p) => p && p.encryptedEpochSecret);
+  if (
+    payload.body &&
+    ((payload.body.encryptedEpochSecret && !payload.body.epochSecret) || hasEncryptedProjects)
+  ) {
     let wrapSeedBytes;
     if (payload.body.wrapMode === 'x25519') {
       const id = recipientIdentity || loadOrCreateIdentity();
@@ -492,11 +572,27 @@ function parseAndVerifyDidCommInvite(inviteUri, recipientIdentity = null) {
       }
       wrapSeedBytes = Buffer.from(fragmentKey, 'base64url');
     }
-    payload.body.epochSecret = unwrapInviteEpochSecret(
-      payload.body.encryptedEpochSecret,
-      wrapSeedBytes,
-      payload.body.groupId
-    );
+    if (payload.body.encryptedEpochSecret && !payload.body.epochSecret) {
+      payload.body.epochSecret = unwrapInviteEpochSecret(
+        payload.body.encryptedEpochSecret,
+        wrapSeedBytes,
+        payload.body.groupId
+      );
+    }
+    if (Array.isArray(payload.body.projects)) {
+      for (const projEntry of payload.body.projects) {
+        if (projEntry && projEntry.encryptedEpochSecret && !projEntry.epochSecret) {
+          projEntry.epochSecret = unwrapInviteEpochSecret(
+            projEntry.encryptedEpochSecret,
+            wrapSeedBytes,
+            projEntry.groupId
+          );
+        }
+      }
+      if (!payload.body.epochSecret && payload.body.projects[0]?.epochSecret) {
+        payload.body.epochSecret = payload.body.projects[0].epochSecret;
+      }
+    }
     if (payload.body.commsGroup && payload.body.commsGroup.encryptedEpochSecret) {
       payload.body.commsGroup.epochSecret = unwrapInviteEpochSecret(
         payload.body.commsGroup.encryptedEpochSecret,
@@ -568,6 +664,10 @@ function initCrdtAndCommsSchema(db) {
     db.exec("ALTER TABLE gotchas ADD COLUMN uid TEXT NOT NULL DEFAULT '';");
     db.exec("ALTER TABLE gotchas ADD COLUMN hlc TEXT NOT NULL DEFAULT '';");
   }
+  const mlsCols = db.prepare('PRAGMA table_info(mls_groups)').all().map((c) => c.name);
+  if (!mlsCols.includes('comms_channel')) {
+    db.exec('ALTER TABLE mls_groups ADD COLUMN comms_channel TEXT;');
+  }
 }
 
 function hydrateMlsGroup(row: Record<string, unknown> | null | undefined): MlsGroupRecord | null {
@@ -580,6 +680,7 @@ function hydrateMlsGroup(row: Record<string, unknown> | null | undefined): MlsGr
     members: JSON.parse(String(row.members || '[]')),
     relays: JSON.parse(String(row.relays || '[]')),
     lastSyncHlc: String(row.last_sync_hlc || ''),
+    ...(row.comms_channel !== null && row.comms_channel !== undefined ? { commsChannel: String(row.comms_channel) } : {}),
     updated: String(row.updated),
   };
 }
@@ -911,86 +1012,114 @@ function backfillProjectCrdtLogInDb(db, project, identityFile, options = {}) {
     String(project || '').toLowerCase().startsWith('@comms/');
 
   if (isComms || options.bridgeMessages) {
-    const msgs = db.prepare("SELECT * FROM messages WHERE status != 'hidden' ORDER BY id ASC").all();
-    const checkMsgOpStmt = db.prepare(
-      "SELECT op_id, hlc, payload FROM crdt_log WHERE project = ? AND entity = 'message' AND record_uid = ? ORDER BY hlc DESC LIMIT 1"
-    );
-    const insertMsgOpStmt = db.prepare(
-      `INSERT OR REPLACE INTO crdt_log (op_id, hlc, project, author_did, entity, record_uid, payload)
-       VALUES (?, ?, ?, ?, 'message', ?, ?)`
-    );
-    const pairedProjects = new Set(
-      db
-        .prepare("SELECT project FROM mls_groups WHERE project NOT LIKE '@comms%'")
-        .all()
-        .map((r) => String(r.project || '').toLowerCase())
-    );
-    const sameOrRelatedProject = (msgProj, targetProj) => {
-      if (!msgProj || msgProj === 'global' || msgProj === '@comms' || msgProj === 'comms') return true;
-      if (msgProj === targetProj) return true;
-      const mLower = String(msgProj).toLowerCase();
-      const tLower = String(targetProj).toLowerCase();
-      if (pairedProjects.has(mLower) && pairedProjects.has(tLower)) return true;
-      const mParts = mLower.split('/');
-      const tParts = tLower.split('/');
-      return mParts.length === 2 && tParts.length === 2 && mParts[1] === tParts[1];
-    };
+    const targetCommsChannel = isComms
+      ? (() => {
+          const pLower = String(project || '').toLowerCase();
+          if (pLower === 'comms' || pLower === '@comms' || pLower.startsWith('@comms/peer/')) return '@comms';
+          const scopePeerMatch = pLower.match(/^(@comms\/scope\/[^/]+)\/peer\//);
+          if (scopePeerMatch) return scopePeerMatch[1];
+          return pLower;
+        })()
+      : resolveProjectCommsChannelInDb(db, project);
 
-    for (const m of msgs) {
-      if (!isComms && !sameOrRelatedProject(m.project, project)) continue;
-      const isLocalSender = !m.from_did || m.from_did === identity.did;
-      const isLocalReplier =
-        (m.status === 'seen' || m.status === 'replied' || m.status === 'delivered') &&
-        m.from_did &&
-        m.from_did !== identity.did;
-      if (!isLocalSender && !isLocalReplier) continue;
-
-      const existingOp = checkMsgOpStmt.get(project, m.uid);
-      let existingStatus = '';
-      let existingReplyHlc = '';
-      if (existingOp && existingOp.payload) {
-        try {
-          const p = JSON.parse(existingOp.payload);
-          existingStatus = p.status || '';
-          existingReplyHlc = p.replyHlc || '';
-        } catch (_) {}
-      }
-      if (
-        existingOp &&
-        !options.forceRequeue &&
-        existingStatus === (m.status || 'pending') &&
-        existingReplyHlc === (m.reply_hlc || '')
-      ) {
-        continue;
-      }
-
-      const baseHlc = m.reply_hlc || m.hlc || nextHlc(identity.did);
-      const opHlc = options.freshHlc ? nextHlc(identity.did, baseHlc) : baseHlc;
-      const payloadProject = isComms ? m.project || 'global' : project;
-      const opId = `${opHlc}:message:${m.uid}`;
-      insertMsgOpStmt.run(
-        opId,
-        opHlc,
-        project,
-        identity.did,
-        m.uid,
-        JSON.stringify({
-          uid: m.uid,
-          hlc: m.hlc || opHlc,
-          project: payloadProject,
-          originalProject: m.project || 'global',
-          fromUser: m.from_user,
-          fromRom: m.from_rom,
-          fromDid: m.from_did || identity.did,
-          toUser: m.to_user,
-          body: m.body,
-          status: m.status || 'pending',
-          replyBody: m.reply_body || '',
-          replyRom: m.reply_rom || '',
-          replyHlc: m.reply_hlc || '',
-          created: m.created,
-        })
+    if (isComms || targetCommsChannel !== '') {
+      const msgs = db.prepare("SELECT * FROM messages WHERE status != 'hidden' ORDER BY id ASC").all();
+      const checkMsgOpStmt = db.prepare(
+        "SELECT op_id, hlc, payload FROM crdt_log WHERE project = ? AND entity = 'message' AND record_uid = ? ORDER BY hlc DESC LIMIT 1"
       );
+      const insertMsgOpStmt = db.prepare(
+        `INSERT OR REPLACE INTO crdt_log (op_id, hlc, project, author_did, entity, record_uid, payload)
+         VALUES (?, ?, ?, ?, 'message', ?, ?)`
+      );
+      const pairedProjects = new Set(
+        db
+          .prepare("SELECT project, comms_channel FROM mls_groups WHERE project NOT LIKE '@comms%'")
+          .all()
+          .filter((r) => {
+            const ch = r.comms_channel === null || r.comms_channel === undefined ? '@comms' : String(r.comms_channel);
+            return ch === targetCommsChannel;
+          })
+          .map((r) => String(r.project || '').toLowerCase())
+      );
+      const messageBelongsToChannel = (msgProj) => {
+        const mRaw = String(msgProj || '').trim();
+        const mLower = mRaw.toLowerCase();
+        if (!mLower || mLower === 'global' || mLower === '@comms' || mLower === 'comms') {
+          return targetCommsChannel === '@comms';
+        }
+        return resolveProjectCommsChannelInDb(db, mRaw) === targetCommsChannel;
+      };
+      const sameOrRelatedProject = (msgProj, targetProj) => {
+        if (!messageBelongsToChannel(msgProj)) return false;
+        if (!msgProj || msgProj === 'global' || msgProj === '@comms' || msgProj === 'comms') {
+          return targetCommsChannel === '@comms';
+        }
+        if (msgProj === targetProj) return true;
+        const mLower = String(msgProj).toLowerCase();
+        const tLower = String(targetProj).toLowerCase();
+        if (pairedProjects.has(mLower) && pairedProjects.has(tLower)) return true;
+        const mParts = mLower.split('/');
+        const tParts = tLower.split('/');
+        return mParts.length === 2 && tParts.length === 2 && mParts[1] === tParts[1];
+      };
+
+      for (const m of msgs) {
+        if (isComms ? !messageBelongsToChannel(m.project) : !sameOrRelatedProject(m.project, project)) continue;
+        const isLocalSender = !m.from_did || m.from_did === identity.did;
+        const isLocalReplier =
+          (m.status === 'seen' || m.status === 'replied' || m.status === 'delivered') &&
+          m.from_did &&
+          m.from_did !== identity.did;
+        if (!isLocalSender && !isLocalReplier) continue;
+
+        const existingOp = checkMsgOpStmt.get(project, m.uid);
+        let existingStatus = '';
+        let existingReplyHlc = '';
+        if (existingOp && existingOp.payload) {
+          try {
+            const p = JSON.parse(existingOp.payload);
+            existingStatus = p.status || '';
+            existingReplyHlc = p.replyHlc || '';
+          } catch (_) {}
+        }
+        if (
+          existingOp &&
+          !options.forceRequeue &&
+          existingStatus === (m.status || 'pending') &&
+          existingReplyHlc === (m.reply_hlc || '')
+        ) {
+          continue;
+        }
+
+        const baseHlc = m.reply_hlc || m.hlc || nextHlc(identity.did);
+        const opHlc = options.freshHlc ? nextHlc(identity.did, baseHlc) : baseHlc;
+        const payloadProject = isComms ? m.project || 'global' : project;
+        const opId = `${opHlc}:message:${m.uid}`;
+        insertMsgOpStmt.run(
+          opId,
+          opHlc,
+          project,
+          identity.did,
+          m.uid,
+          JSON.stringify({
+            uid: m.uid,
+            hlc: m.hlc || opHlc,
+            project: payloadProject,
+            originalProject: m.project || 'global',
+            commsChannel: targetCommsChannel,
+            fromUser: m.from_user,
+            fromRom: m.from_rom,
+            fromDid: m.from_did || identity.did,
+            toUser: m.to_user,
+            body: m.body,
+            status: m.status || 'pending',
+            replyBody: m.reply_body || '',
+            replyRom: m.reply_rom || '',
+            replyHlc: m.reply_hlc || '',
+            created: m.created,
+          })
+        );
+      }
     }
     if (isComms) return;
   }
@@ -1159,12 +1288,34 @@ function applyCrdtOpsInDb(db, ops, identityFile, allowedProject = null) {
     if (op.payload.replyHlc && !isHlcWithinDrift(op.payload.replyHlc, nowMs)) continue;
 
     if (allowedProject) {
+      const allowedLower = String(allowedProject).toLowerCase();
       const isCommsOnly =
-        allowedProject === '@comms' ||
-        allowedProject === 'comms' ||
-        String(allowedProject).toLowerCase().startsWith('@comms/');
+        allowedLower === '@comms' ||
+        allowedLower === 'comms' ||
+        allowedLower.startsWith('@comms/');
       if (isCommsOnly) {
         if (op.entity !== 'message' && op.entity !== 'message_tombstone') continue;
+        const allowedChannel = (() => {
+          if (allowedLower === 'comms' || allowedLower === '@comms' || allowedLower.startsWith('@comms/peer/')) return '@comms';
+          const m = allowedLower.match(/^(@comms\/scope\/[^/]+)\/peer\//);
+          return m ? m[1] : allowedLower;
+        })();
+        if (op.payload.commsChannel !== undefined && op.payload.commsChannel !== null) {
+          const opCh = String(op.payload.commsChannel).trim().toLowerCase() || '@comms';
+          if (opCh !== allowedChannel) continue;
+        }
+        const msgProjRaw = String(op.payload.project || '').trim();
+        const msgProjLower = msgProjRaw.toLowerCase();
+        if (isScopedCommsChannel(allowedChannel)) {
+          if (!msgProjLower || msgProjLower === 'global' || msgProjLower === '@comms' || msgProjLower === 'comms') {
+            continue;
+          }
+          const pCh = resolveProjectCommsChannelInDb(db, msgProjRaw);
+          if (pCh !== allowedChannel) continue;
+        } else if (allowedChannel === '@comms' && msgProjLower && msgProjLower !== 'global' && msgProjLower !== '@comms' && msgProjLower !== 'comms') {
+          const pCh = resolveProjectCommsChannelInDb(db, msgProjRaw);
+          if (pCh !== '@comms') continue;
+        }
       } else {
         const sameProjectOrRenamedOwner = (candidate, target) => {
           if (!candidate || candidate === 'global') return false;
@@ -1330,8 +1481,17 @@ function applyCrdtOpsInDb(db, ops, identityFile, allowedProject = null) {
 
 function reconcileCommsGroupInDb(db, group, envelope, commsGroup) {
   if (!commsGroup || !commsGroup.groupId || !commsGroup.epochSecret) return;
+  const projectChannel =
+    group.commsChannel === undefined || group.commsChannel === null
+      ? '@comms'
+      : String(group.commsChannel).trim().toLowerCase();
+  if (!projectChannel) return;
+
   const cg = commsGroup;
-  const localCommsRow = db.prepare("SELECT * FROM mls_groups WHERE project = '@comms'").get();
+  const incomingChannel = String(cg.channel || '@comms').trim().toLowerCase();
+  if (incomingChannel !== projectChannel) return;
+
+  const localCommsRow = db.prepare('SELECT * FROM mls_groups WHERE project = ?').get(projectChannel);
   const localComms = localCommsRow ? hydrateMlsGroup(localCommsRow) : null;
   const mergedMembers = [...(localComms?.members || []), ...(group.members || [])];
   const senderIsV2 = Number(envelope?.v) >= 2;
@@ -1362,17 +1522,27 @@ function reconcileCommsGroupInDb(db, group, envelope, commsGroup) {
   const now = new Date().toISOString();
   if (!localComms) {
     db.prepare(
-      `INSERT INTO mls_groups (project, group_id, epoch, epoch_secret, members, relays, last_sync_hlc, updated)
-       VALUES ('@comms', ?, ?, ?, ?, ?, '', ?)`
-    ).run(cg.groupId, Number(cg.epoch || 1), cg.epochSecret, JSON.stringify(dedupMembers), JSON.stringify(mergedRelays), now);
-    backfillProjectCrdtLogInDb(db, '@comms', undefined, { freshHlc: true, forceRequeue: true });
+      `INSERT INTO mls_groups (project, group_id, epoch, epoch_secret, members, relays, last_sync_hlc, comms_channel, updated)
+       VALUES (?, ?, ?, ?, ?, ?, '', ?, ?)`
+    ).run(
+      projectChannel,
+      cg.groupId,
+      Number(cg.epoch || 1),
+      cg.epochSecret,
+      JSON.stringify(dedupMembers),
+      JSON.stringify(mergedRelays),
+      projectChannel,
+      now
+    );
+    backfillProjectCrdtLogInDb(db, projectChannel, undefined, { freshHlc: true, forceRequeue: true });
     return;
   }
   if (localComms.groupId === cg.groupId) {
-    db.prepare("UPDATE mls_groups SET members = ?, relays = ?, updated = ? WHERE project = '@comms'").run(
+    db.prepare('UPDATE mls_groups SET members = ?, relays = ?, updated = ? WHERE project = ?').run(
       JSON.stringify(dedupMembers),
       JSON.stringify(mergedRelays),
-      now
+      now,
+      projectChannel
     );
     return;
   }
@@ -1386,24 +1556,28 @@ function reconcileCommsGroupInDb(db, group, envelope, commsGroup) {
   const winner = remoteWins
     ? { groupId: cg.groupId, epoch: remoteEpoch, epochSecret: cg.epochSecret }
     : { groupId: localComms.groupId, epoch: localEpoch, epochSecret: localComms.epochSecret };
+  const loserProject =
+    projectChannel === '@comms' ? `@comms/peer/${loser.groupId}` : `${projectChannel}/peer/${loser.groupId}`;
 
   db.prepare(
-    `INSERT INTO mls_groups (project, group_id, epoch, epoch_secret, members, relays, last_sync_hlc, updated)
-     VALUES (?, ?, ?, ?, ?, ?, '', ?)
+    `INSERT INTO mls_groups (project, group_id, epoch, epoch_secret, members, relays, last_sync_hlc, comms_channel, updated)
+     VALUES (?, ?, ?, ?, ?, ?, '', ?, ?)
      ON CONFLICT(project) DO UPDATE SET
        group_id = excluded.group_id,
        epoch = excluded.epoch,
        epoch_secret = excluded.epoch_secret,
        members = excluded.members,
        relays = excluded.relays,
+       comms_channel = excluded.comms_channel,
        updated = excluded.updated`
   ).run(
-    `@comms/peer/${loser.groupId}`,
+    loserProject,
     loser.groupId,
     loser.epoch,
     loser.epochSecret,
     JSON.stringify(dedupMembers),
     JSON.stringify(mergedRelays),
+    projectChannel,
     now
   );
 
@@ -1411,14 +1585,23 @@ function reconcileCommsGroupInDb(db, group, envelope, commsGroup) {
     db.prepare(
       `UPDATE mls_groups
        SET group_id = ?, epoch = ?, epoch_secret = ?, members = ?, relays = ?, last_sync_hlc = '', updated = ?
-       WHERE project = '@comms'`
-    ).run(winner.groupId, winner.epoch, winner.epochSecret, JSON.stringify(dedupMembers), JSON.stringify(mergedRelays), now);
-    backfillProjectCrdtLogInDb(db, '@comms', undefined, { freshHlc: true, forceRequeue: true });
-  } else {
-    db.prepare("UPDATE mls_groups SET members = ?, relays = ?, updated = ? WHERE project = '@comms'").run(
+       WHERE project = ?`
+    ).run(
+      winner.groupId,
+      winner.epoch,
+      winner.epochSecret,
       JSON.stringify(dedupMembers),
       JSON.stringify(mergedRelays),
-      now
+      now,
+      projectChannel
+    );
+    backfillProjectCrdtLogInDb(db, projectChannel, undefined, { freshHlc: true, forceRequeue: true });
+  } else {
+    db.prepare('UPDATE mls_groups SET members = ?, relays = ?, updated = ? WHERE project = ?').run(
+      JSON.stringify(dedupMembers),
+      JSON.stringify(mergedRelays),
+      now,
+      projectChannel
     );
   }
 }
@@ -1436,6 +1619,10 @@ module.exports = {
   ratchetEpochSecret,
   sealMlsApplicationMessage,
   openMlsApplicationMessage,
+  isPeerCommsChannel,
+  isScopedCommsChannel,
+  normalizeCommsScope,
+  resolveProjectCommsChannelInDb,
   createDidCommInvite,
   parseAndVerifyDidCommInvite,
   initCrdtAndCommsSchema,
